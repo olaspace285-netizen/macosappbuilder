@@ -1,4 +1,4 @@
-name: Ubuntu OpenCode CLI Terminal
+name: Ubuntu OpenCode CLI Terminal (Auto-Verified CF Tunnel)
 
 on:
   workflow_dispatch:
@@ -13,52 +13,44 @@ jobs:
         uses: actions/checkout@v4
 
       # ------------------------------------------------------------
-      # 1) Install Node.js and OpenCode CLI (with PATH fix)
+      # 1) Install Node.js + OpenCode CLI (PATH-safe)
       # ------------------------------------------------------------
       - name: Install Node.js and OpenCode CLI
         run: |
           set -euo pipefail
-
-          # Node.js 18+ required
           if ! command -v node >/dev/null 2>&1; then
             curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
             sudo apt-get install -y nodejs
           fi
           node --version
 
-          # Install OpenCode CLI via official installer
           if ! command -v opencode >/dev/null 2>&1; then
             curl -fsSL https://opencode.ai/install | bash
           fi
 
-          # The installer places the binary in ~/.opencode/bin but does not
-          # persist PATH for non-interactive GitHub Actions shells.
+          # PATH fix for non-interactive shells + persist for later steps
           export PATH="$HOME/.opencode/bin:$PATH"
           echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
 
-          # Fallback: install via npm if still missing
+          # Fallback if installer did not place a binary
           if ! command -v opencode >/dev/null 2>&1; then
-            echo "Installer did not produce a binary — trying npm fallback..."
+            echo "⚠️ installer produced no binary — trying npm fallback"
             sudo npm install --global @opencode/cli || true
           fi
 
-          # Final verification
           if ! command -v opencode >/dev/null 2>&1; then
-            echo "❌ opencode still not found. Contents of ~/.opencode/bin:"
-            ls -la "$HOME/.opencode/bin" 2>/dev/null || echo "(directory missing)"
+            echo "❌ opencode still not found"
+            ls -la "$HOME/.opencode/bin" 2>/dev/null || true
             exit 1
           fi
-
-          echo "✅ opencode version:"
           opencode --version
 
       # ------------------------------------------------------------
-      # 2) Install ttyd and cloudflared
+      # 2) Install ttyd + cloudflared
       # ------------------------------------------------------------
       - name: Install ttyd and cloudflared
         run: |
           set -euo pipefail
-
           if ! command -v ttyd >/dev/null 2>&1; then
             curl -L -o /tmp/ttyd \
               https://github.com/tsl0922/ttyd/releases/latest/download/ttyd.x86_64
@@ -79,53 +71,176 @@ jobs:
           cloudflared --version
 
       # ------------------------------------------------------------
-      # 3) Start ttyd (password-protected web terminal)
+      # 3) Write shared tunnel helpers (used by tunnel + keep-alive)
       # ------------------------------------------------------------
-      - name: Start ttyd
+      - name: Prepare tunnel helper functions
+        run: |
+          cat > /tmp/tunnel-helpers.sh <<'HELPERS'
+          #!/bin/bash
+          # Shared helpers for tunnel lifecycle management.
+          TTYD_PORT=7681
+
+          # Return the latest trycloudflare URL from a log file
+          tunnel_url_from_log() {
+            grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' "$1" 2>/dev/null | tail -1
+          }
+
+          # Wait until hostname resolves in Cloudflare DNS via DoH (Status:0)
+          dns_ready() {
+            local host="$1"
+            local s
+            for i in $(seq 1 30); do
+              s=$(curl -s --max-time 5 \
+                "https://cloudflare-dns.com/dns-query?name=${host}&type=A" \
+                -H 'accept: application/dns-json' 2>/dev/null \
+                | grep -oE '"Status":[0-9]+' | cut -d: -f2 || true)
+              [ "$s" = "0" ] && return 0
+              sleep 3
+            done
+            return 1
+          }
+
+          # HTTP reachability check through the public tunnel
+          # 401 is expected (ttyd basic auth). 530 = tunnel broken.
+          http_alive() {
+            local url="$1"
+            local code
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 -L "$url" || true)
+            case "$code" in
+              200|301|302|401|403) return 0 ;;
+              *) return 1 ;;
+            esac
+          }
+
+          # Start or restart ttyd, verify local HTTP status
+          start_ttyd() {
+            pkill -f "ttyd -i 127.0.0.1 -p ${TTYD_PORT}" >/dev/null 2>&1 || true
+            sleep 1
+            nohup ttyd -i 127.0.0.1 -p "${TTYD_PORT}" \
+              -c "${TTYD_USER}:${TTYD_PASS}" bash \
+              > /tmp/ttyd.log 2>&1 &
+            sleep 2
+            local code
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 \
+              "http://127.0.0.1:${TTYD_PORT}" || true)
+            echo "ttyd start -> HTTP $code"
+            [ "$code" = "401" ] || [ "$code" = "200" ]
+          }
+
+          # Start/restart cloudflared, wait for URL, DNS and HTTP readiness.
+          # Returns:
+          #   0 = tunnel live + verified
+          #   1 = failure
+          #   2 = Cloudflare rate limit detected (caller should back off)
+          start_tunnel() {
+            pkill -f "cloudflared tunnel.*127.0.0.1:${TTYD_PORT}" >/dev/null 2>&1 || true
+            sleep 2
+            : > /tmp/cf-ttyd.new.log
+            nohup cloudflared tunnel --no-autoupdate \
+              --url "http://127.0.0.1:${TTYD_PORT}" \
+              > /tmp/cf-ttyd.new.log 2>&1 &
+
+            local url=""
+            for i in $(seq 1 60); do
+              url="$(tunnel_url_from_log /tmp/cf-ttyd.new.log)"
+              [ -n "$url" ] && break
+              sleep 2
+            done
+
+            cat /tmp/cf-ttyd.new.log >> /tmp/cf-ttyd.log 2>/dev/null || true
+
+            if [ -z "$url" ]; then
+              echo "❌ no tunnel URL in log"
+              if grep -qiE '429|too many requests|rate limit' /tmp/cf-ttyd.new.log; then
+                echo "🚫 Cloudflare rate limit detected — caller should back off"
+                return 2
+              fi
+              tail -30 /tmp/cf-ttyd.new.log || true
+              return 1
+            fi
+
+            local host="${url#https://}"
+            echo "⏳ waiting DNS propagation for ${host} ..."
+            if ! dns_ready "$host"; then
+              echo "❌ DNS never resolved for ${host}"
+              return 1
+            fi
+
+            echo "⏳ waiting HTTP reachability for ${url} ..."
+            local ok=0
+            for i in $(seq 1 30); do
+              if http_alive "$url"; then ok=1; break; fi
+              sleep 3
+            done
+            if [ "$ok" != "1" ]; then
+              echo "❌ tunnel not HTTP reachable"
+              return 1
+            fi
+
+            echo "$url" > /tmp/current_url.txt
+            echo "$url" > "$HOME/tunnel_url.txt"
+            echo "✅ tunnel ready: $url"
+            return 0
+          }
+          HELPERS
+          chmod +x /tmp/tunnel-helpers.sh
+          echo "✅ helpers written"
+
+      # ------------------------------------------------------------
+      # 4) Start ttyd
+      # ------------------------------------------------------------
+      - name: Start ttyd web terminal
         env:
           TTYD_USER: ${{ secrets.TTYD_USER || 'admin' }}
           TTYD_PASS: ${{ secrets.TTYD_PASS || 'admin' }}
         run: |
           set -euo pipefail
-          nohup ttyd -i 127.0.0.1 -p 7681 \
-            -c "${TTYD_USER}:${TTYD_PASS}" bash \
-            > /tmp/ttyd.log 2>&1 &
-          sleep 2
-          CODE="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:7681 || true)"
-          echo "ttyd status: $CODE"
-          if [ "$CODE" != "401" ] && [ "$CODE" != "200" ]; then
-            echo "❌ ttyd failed (HTTP $CODE)"
+          source /tmp/tunnel-helpers.sh
+          start_ttyd || {
+            echo "❌ ttyd failed to start"
             cat /tmp/ttyd.log
             exit 1
-          fi
-          echo "✅ ttyd is up (HTTP $CODE — 401 means auth enabled, correct)"
+          }
+          echo "✅ ttyd running"
 
       # ------------------------------------------------------------
-      # 4) Start Cloudflare Quick Tunnel
+      # 5) Start tunnel + verify DNS + verify HTTP (with retries)
       # ------------------------------------------------------------
-      - name: Start Cloudflare tunnel
+      - name: Start Cloudflare tunnel (verified)
         id: tunnel
         run: |
           set -euo pipefail
-          : > /tmp/cf-ttyd.log
-          nohup cloudflared tunnel --no-autoupdate \
-            --url http://127.0.0.1:7681 \
-            > /tmp/cf-ttyd.log 2>&1 &
+          source /tmp/tunnel-helpers.sh
 
-          URL=""
-          for i in $(seq 1 45); do
-            URL="$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cf-ttyd.log | head -1 || true)"
-            [ -n "$URL" ] && break
-            sleep 2
+          attempt=1
+          while [ "$attempt" -le 3 ]; do
+            echo "--- tunnel start attempt ${attempt} ---"
+            rc=0
+            start_tunnel || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              break
+            elif [ "$rc" -eq 2 ]; then
+              echo "🚫 rate limited; backing off 300s"
+              sleep 300
+            else
+              echo "⚠️ tunnel attempt failed; retrying in 30s"
+              sleep 30
+            fi
+            attempt=$((attempt + 1))
           done
 
-          [ -n "$URL" ] || { echo "Failed to get tunnel URL"; cat /tmp/cf-ttyd.log; exit 1; }
-          echo "✅ Tunnel URL: $URL"
+          if [ ! -s /tmp/current_url.txt ]; then
+            echo "❌ tunnel could not be started/verified after retries"
+            exit 1
+          fi
+
+          URL="$(cat /tmp/current_url.txt)"
+          echo "✅ verified tunnel URL: $URL"
           echo "TTYD_URL=$URL" >> "$GITHUB_ENV"
           echo "TTYD_URL=$URL" >> "$GITHUB_OUTPUT"
 
       # ------------------------------------------------------------
-      # 5) Publish connection info
+      # 6) Publish connection info
       # ------------------------------------------------------------
       - name: Publish connection info
         if: always()
@@ -133,56 +248,108 @@ jobs:
           TTYD_USER: ${{ secrets.TTYD_USER || 'admin' }}
           TTYD_PASS: ${{ secrets.TTYD_PASS || 'admin' }}
         run: |
+          URL="${TTYD_URL:-$(cat /tmp/current_url.txt 2>/dev/null || echo failed)}"
           echo "================================================================"
-          echo "🌐  Web Terminal URL : ${TTYD_URL:-failed}"
+          echo "🌐  Web Terminal URL : ${URL}"
           echo "👤  Username         : $TTYD_USER"
           echo "🔑  Password         : $TTYD_PASS"
           echo "🧰  OpenCode version : $(opencode --version 2>&1 || echo 'not found')"
           echo "================================================================"
-          echo "::notice title=Web Terminal::${TTYD_URL:-failed} (user:${TTYD_USER})"
+          echo "::notice title=Web Terminal::${URL} (user:${TTYD_USER})"
 
           {
             echo "## 🐧 Ubuntu OpenCode CLI Terminal"
             echo ""
             echo "| Field | Value |"
             echo "|---|---|"
-            echo "| **Web Terminal URL** | ${TTYD_URL:-failed} |"
+            echo "| **Web Terminal URL** | ${URL} |"
             echo "| **Username** | \`${TTYD_USER}\` |"
             echo "| **Password** | \`${TTYD_PASS}\` |"
             echo "| **OpenCode CLI** | \`$(opencode --version 2>&1 || echo 'not found')\` |"
             echo ""
-            echo "### How to use"
+            echo "### Notes"
             echo ""
-            echo "1. Open the **Web Terminal URL** above and log in."
-            echo "2. Run \`opencode\` inside the terminal to start the AI agent."
-            echo "3. OpenCode can read, edit, and run commands in your repo."
+            echo "- URL verified via Cloudflare DoH (DNS) and HTTP reachability before publishing."
+            echo "- If the URL ever rotates, the watchdog appends the **new URL** below."
+            echo "- Inside the terminal you can also run: \`cat ~/tunnel_url.txt\`"
             echo ""
             echo "> ⚠️ **macOS/iOS builds:** Ubuntu cannot natively compile Apple apps."
-            echo "> To build from this runner, connect to a remote Mac (SSH) or use a"
-            echo "> cloud macOS sandbox service."
+            echo "> Use a remote Mac (SSH) or a cloud macOS sandbox for real \`.ipa\` builds."
           } >> "$GITHUB_STEP_SUMMARY"
 
       # ------------------------------------------------------------
-      # 6) Keep runner alive (with self-heal)
+      # 7) Keep runner alive with verified self-healing
       # ------------------------------------------------------------
-      - name: Keep runner alive
+      - name: Keep runner alive (auto-verify + auto-repair)
         env:
           TTYD_USER: ${{ secrets.TTYD_USER || 'admin' }}
           TTYD_PASS: ${{ secrets.TTYD_PASS || 'admin' }}
         run: |
-          echo "Runner alive — terminal is live for up to 6 hours."
-          while sleep 60; do
-            if ! nc -z 127.0.0.1 7681 2>/dev/null; then
-              echo "⚠️ ttyd down — restarting"
-              nohup ttyd -i 127.0.0.1 -p 7681 \
-                -c "${TTYD_USER}:${TTYD_PASS}" bash \
-                > /tmp/ttyd.log 2>&1 &
-              sleep 2
+          source /tmp/tunnel-helpers.sh
+
+          fail_count=0
+          i=0
+
+          restart_and_publish() {
+            local rc=0
+            start_tunnel || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              local newurl
+              newurl="$(cat /tmp/current_url.txt)"
+              echo "🔁 URL rotated -> ${newurl}"
+              echo "::notice title=New Tunnel URL::${newurl}"
+              {
+                echo ""
+                echo "### 🔄 Tunnel rotated at $(date -u +%H:%M:%S) UTC"
+                echo ""
+                echo "**New URL:** ${newurl}"
+                echo ""
+                echo "> Old URL is dead. Use the new one above."
+              } >> "$GITHUB_STEP_SUMMARY"
+            elif [ "$rc" -eq 2 ]; then
+              echo "🚫 rate limited during restart; retrying in 300s"
+              sleep 300
+            else
+              echo "❌ tunnel restart failed; retrying in 60s"
+              sleep 60
             fi
-            if ! pgrep -f "cloudflared tunnel.*127.0.0.1:7681" >/dev/null; then
-              echo "⚠️ ttyd tunnel down — restarting"
-              nohup cloudflared tunnel --no-autoupdate \
-                --url http://127.0.0.1:7681 \
-                >> /tmp/cf-ttyd.log 2>&1 &
+          }
+
+          echo "Watchdog running — checking ttyd every 60s, tunnel every ~3 min."
+
+          while true; do
+            sleep 60
+            i=$((i + 1))
+
+            # 1) ttyd local health (does not affect tunnel URL)
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 \
+              "http://127.0.0.1:${TTYD_PORT}" || true)
+            if [ "$code" != "401" ] && [ "$code" != "200" ]; then
+              echo "⚠️ ttyd local down (HTTP ${code}) — restarting"
+              start_ttyd || echo "⚠️ ttyd restart failed"
+            fi
+
+            # 2) cloudflared process health
+            if ! pgrep -f "cloudflared tunnel.*127.0.0.1:${TTYD_PORT}" >/dev/null; then
+              echo "⚠️ cloudflared process missing — restarting tunnel"
+              restart_and_publish
+              continue
+            fi
+
+            # 3) External liveness every ~3 minutes (avoid hammering)
+            if [ $((i % 3)) -eq 0 ]; then
+              url="$(cat /tmp/current_url.txt 2>/dev/null || true)"
+              if [ -n "$url" ] && ! http_alive "$url"; then
+                fail_count=$((fail_count + 1))
+                echo "⚠️ external HTTP check failed (${fail_count}x) for ${url}"
+                if [ "$fail_count" -ge 2 ]; then
+                  echo "❌ tunnel appears dead — restarting"
+                  fail_count=0
+                  restart_and_publish
+                fi
+              else
+                fail_count=0
+                echo "✅ tunnel alive: ${url}"
+              fi
             fi
           done
