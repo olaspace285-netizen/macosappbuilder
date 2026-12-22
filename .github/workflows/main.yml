@@ -1,10 +1,10 @@
-name: Docker-OSX Web Terminal + Xcode (Ubuntu)
+name: Docker-OSX Headless Terminal + Xcode (Ubuntu)
 
 on:
   workflow_dispatch:
 
 jobs:
-  docker-osx-terminal:
+  docker-osx-headless:
     runs-on: ubuntu-latest
     timeout-minutes: 360
 
@@ -12,13 +12,18 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Check disk space
+        run: |
+          df -h
+          echo "Docker-OSX needs ~50 GB free (17.5 GB image + runtime)."
+
       - name: Install QEMU, Docker, and utilities
         run: |
           set -euo pipefail
           sudo apt-get update -y
           sudo apt-get install -y \
             qemu-system-x86 qemu-utils cpu-checker docker.io \
-            netcat-openbsd sshpass novnc websockify
+            netcat-openbsd sshpass
           qemu-system-x86_64 --version | head -1
           docker --version
 
@@ -48,26 +53,132 @@ jobs:
           ttyd --version
           cloudflared --version
 
-      - name: Start ttyd web terminal
+      # ------------------------------------------------------------
+      # Pull the headless macOS image
+      # :naked-auto is built for headless CI/CD (SSH enabled, no GUI)
+      # :auto also works but may be missing from Docker Hub
+      # ------------------------------------------------------------
+      - name: Pull Docker-OSX headless image
+        run: |
+          set -euo pipefail
+          sudo docker pull sickcodes/docker-osx:naked-auto \
+            || sudo docker pull sickcodes/docker-osx:auto \
+            || { echo "❌ Neither :naked-auto nor :auto found"; exit 1; }
+
+      # ------------------------------------------------------------
+      # Start macOS headless (NO X11, NO DISPLAY, NO noVNC)
+      # ------------------------------------------------------------
+      - name: Start Docker-OSX headless
+        env:
+          OSX_USER: ${{ secrets.OSX_USER || 'user' }}
+          OSX_PASS: ${{ secrets.OSX_PASS || 'alpine' }}
+        run: |
+          set -euo pipefail
+          IMAGE="$(sudo docker images --format '{{.Repository}}:{{.Tag}}' | grep -E 'sickcodes/docker-osx:(naked-auto|auto)' | head -1)"
+          echo "Using image: $IMAGE"
+          sudo docker rm -f macos 2>/dev/null || true
+
+          sudo docker run -d --name macos \
+            --device /dev/kvm \
+            -p 50922:10022 \
+            -e "USERNAME=${OSX_USER}" \
+            -e "PASSWORD=${OSX_PASS}" \
+            -e "RAM=6" \
+            -e "CPU_CORES=3" \
+            "$IMAGE"
+
+          sleep 20
+          sudo docker ps -a
+          echo "--- container logs (first 60 lines) ---"
+          sudo docker logs macos 2>&1 | head -60 || true
+
+      # ------------------------------------------------------------
+      # Wait for macOS SSH to become reachable
+      # ------------------------------------------------------------
+      - name: Wait for macOS SSH
+        timeout-minutes: 120
+        run: |
+          set -euo pipefail
+          echo "Waiting for macOS SSH on 127.0.0.1:50922 ..."
+          UP=false
+          for i in $(seq 1 720); do
+            if nc -z 127.0.0.1 50922 2>/dev/null; then
+              echo "✅ SSH up after $((i*10)) seconds"
+              UP=true
+              break
+            fi
+            if [ $((i % 30)) -eq 0 ]; then
+              echo "[$((i*10))s] still waiting..."
+              sudo docker ps --filter name=macos --format '{{.Status}}' || true
+            fi
+            sleep 10
+          done
+          if [ "$UP" != "true" ]; then
+            echo "❌ SSH never came up — macOS did not boot in time"
+            sudo docker logs macos 2>&1 | tail -80 || true
+            exit 1
+          fi
+
+      # ------------------------------------------------------------
+      # Install Xcode CLI tools inside macOS (headless)
+      # ------------------------------------------------------------
+      - name: Install Xcode CLI tools inside macOS
+        continue-on-error: true
+        env:
+          OSX_USER: ${{ secrets.OSX_USER || 'user' }}
+          OSX_PASS: ${{ secrets.OSX_PASS || 'alpine' }}
+        run: |
+          set -euo pipefail
+          SSH="sshpass -p $OSX_PASS ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -p 50922"
+
+          $SSH "${OSX_USER}@127.0.0.1" "bash -lc '
+            echo \"$OSX_PASS\" | sudo -S touch /tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress
+            PROD=\$(softwareupdate -l 2>/dev/null | grep -B1 -E \"Command Line Tools (.*) for Xcode\" | grep -oE \"Command Line Tools.*\" | tail -1)
+            echo \"Found product: \$PROD\"
+            if [ -n \"\$PROD\" ]; then
+              echo \"$OSX_PASS\" | sudo -S softwareupdate -i \"\$PROD\" --verbose
+            else
+              echo \"CLT product not found; trying --install -a\"
+              echo \"$OSX_PASS\" | sudo -S softwareupdate --install -a --verbose || true
+            fi
+            echo \"$OSX_PASS\" | sudo -S rm -f /tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress
+          '"
+
+          echo "---- Verify ----"
+          $SSH "${OSX_USER}@127.0.0.1" "xcode-select -p; xcodebuild -version 2>&1 || echo 'xcodebuild not yet available'"
+
+      # ------------------------------------------------------------
+      # Start ttyd — but instead of a host shell, SSH straight into macOS
+      # ------------------------------------------------------------
+      - name: Start ttyd (SSH into macOS)
         env:
           TTYD_USER: ${{ secrets.TTYD_USER || 'admin' }}
           TTYD_PASS: ${{ secrets.TTYD_PASS || 'admin' }}
+          OSX_USER: ${{ secrets.OSX_USER || 'user' }}
+          OSX_PASS: ${{ secrets.OSX_PASS || 'alpine' }}
         run: |
           set -euo pipefail
+          # ttyd runs an SSH command that logs into the macOS container
           nohup ttyd -i 127.0.0.1 -p 7681 \
-            -c "${TTYD_USER}:${TTYD_PASS}" bash \
+            -c "${TTYD_USER}:${TTYD_PASS}" \
+            sshpass -p "${OSX_PASS}" ssh -o StrictHostKeyChecking=no \
+              -o UserKnownHostsFile=/dev/null -p 50922 \
+              "${OSX_USER}@127.0.0.1" \
             > /tmp/ttyd.log 2>&1 &
           sleep 2
           CODE="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:7681 || true)"
           echo "ttyd status: $CODE"
           if [ "$CODE" != "401" ] && [ "$CODE" != "200" ]; then
-            echo "❌ ttyd failed to start (HTTP $CODE)"
+            echo "❌ ttyd failed (HTTP $CODE)"
             cat /tmp/ttyd.log
             exit 1
           fi
-          echo "✅ ttyd is up (HTTP $CODE — 401 means auth enabled, which is correct)"
+          echo "✅ ttyd is up (HTTP $CODE — 401 means auth enabled, correct)"
 
-      - name: Start Cloudflare tunnel (ttyd)
+      # ------------------------------------------------------------
+      # Cloudflare tunnel for ttyd
+      # ------------------------------------------------------------
+      - name: Start Cloudflare tunnel
         id: tunnel
         run: |
           set -euo pipefail
@@ -86,164 +197,70 @@ jobs:
           echo "TTYD_URL=$URL" >> "$GITHUB_ENV"
           echo "TTYD_URL=$URL" >> "$GITHUB_OUTPUT"
 
-      - name: Pull Docker-OSX image
-        run: |
-          sudo docker pull sickcodes/docker-osx:latest
-
-      - name: Start Docker-OSX container
-        env:
-          OSX_USER: ${{ secrets.OSX_USER || 'user' }}
-          OSX_PASS: ${{ secrets.OSX_PASS || 'pass' }}
-        run: |
-          set -euo pipefail
-          sudo docker rm -f macos 2>/dev/null || true
-          sudo docker run -d --name macos \
-            --device /dev/kvm \
-            -p 50922:10022 \
-            -p 5900:5900 \
-            -e "USERNAME=${OSX_USER}" \
-            -e "PASSWORD=${OSX_PASS}" \
-            -e "RAM=6" \
-            -e "CPU_CORES=3" \
-            -e "DISPLAY=false" \
-            sickcodes/docker-osx:latest
-          sleep 20
-          sudo docker ps -a
-          echo "--- container logs (first 60 lines) ---"
-          sudo docker logs macos 2>&1 | head -60 || true
-
-      - name: Wait for macOS SSH
-        timeout-minutes: 180
-        run: |
-          set -euo pipefail
-          echo "Waiting for macOS SSH on 127.0.0.1:50922..."
-          echo "The :latest image boots into the macOS installer."
-          echo "Use the noVNC URL (published below) to complete the one-time GUI installation."
-          UP=false
-          for i in $(seq 1 1080); do
-            if nc -z 127.0.0.1 50922 2>/dev/null; then
-              echo "✅ SSH up after $((i*10)) seconds"
-              UP=true
-              break
-            fi
-            if [ $((i % 30)) -eq 0 ]; then
-              echo "[$((i*10))s] still waiting..."
-              sudo docker ps --filter name=macos --format '{{.Status}}' || true
-            fi
-            sleep 10
-          done
-          if [ "$UP" != "true" ]; then
-            echo "❌ SSH never came up in time"
-            sudo docker logs macos 2>&1 | tail -80 || true
-            exit 1
-          fi
-
-      - name: Install Xcode CLI tools inside macOS
-        continue-on-error: true
-        env:
-          OSX_USER: ${{ secrets.OSX_USER || 'user' }}
-          OSX_PASS: ${{ secrets.OSX_PASS || 'pass' }}
-        run: |
-          set -euo pipefail
-          SSH="sshpass -p $OSX_PASS ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -p 50922"
-          echo "---- Trigger on-demand CLT install (headless) ----"
-          $SSH "${OSX_USER}@127.0.0.1" "bash -lc '
-            echo \"$OSX_PASS\" | sudo -S touch /tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress
-            PROD=\$(softwareupdate -l 2>/dev/null | grep -B1 -E \"Command Line Tools (.*) for Xcode\" | grep -oE \"Command Line Tools.*\" | tail -1)
-            echo \"Found product: \$PROD\"
-            if [ -n \"\$PROD\" ]; then
-              echo \"$OSX_PASS\" | sudo -S softwareupdate -i \"\$PROD\" --verbose
-            else
-              echo \"CLT product not found via softwareupdate; trying --install -a\"
-              echo \"$OSX_PASS\" | sudo -S softwareupdate --install -a --verbose || true
-            fi
-            echo \"$OSX_PASS\" | sudo -S rm -f /tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress
-          '"
-          echo "---- Verify ----"
-          $SSH "${OSX_USER}@127.0.0.1" "xcode-select -p; xcodebuild -version 2>&1 || echo 'xcodebuild not yet available'"
-
-      - name: Start noVNC + CF tunnel for macOS GUI
-        continue-on-error: true
-        run: |
-          set -euo pipefail
-          nohup websockify --web=/usr/share/novnc/ 6080 127.0.0.1:5900 \
-            > /tmp/novnc.log 2>&1 &
-          sleep 2
-          : > /tmp/cf-novnc.log
-          nohup cloudflared tunnel --no-autoupdate \
-            --url http://127.0.0.1:6080 \
-            > /tmp/cf-novnc.log 2>&1 &
-          URL=""
-          for i in $(seq 1 45); do
-            URL="$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cf-novnc.log | head -1 || true)"
-            [ -n "$URL" ] && break
-            sleep 2
-          done
-          if [ -n "$URL" ]; then
-            echo "NOVNC_URL=$URL" >> "$GITHUB_ENV"
-            echo "✅ noVNC URL: $URL"
-          else
-            echo "⚠️ noVNC tunnel failed — GUI access will be unavailable"
-          fi
-
+      # ------------------------------------------------------------
+      # Publish connection info
+      # ------------------------------------------------------------
       - name: Publish connection info
         if: always()
         env:
           TTYD_USER: ${{ secrets.TTYD_USER || 'admin' }}
           TTYD_PASS: ${{ secrets.TTYD_PASS || 'admin' }}
           OSX_USER:  ${{ secrets.OSX_USER  || 'user' }}
-          OSX_PASS:  ${{ secrets.OSX_PASS  || 'pass' }}
+          OSX_PASS:  ${{ secrets.OSX_PASS  || 'alpine' }}
         run: |
           {
-            echo "## 🐧🍎 Docker-OSX Web Terminal"
+            echo "## 🐧🍎 Docker-OSX Headless Terminal"
             echo ""
             echo "| Field | Value |"
             echo "|---|---|"
-            echo "| **Ubuntu Web Terminal** | ${TTYD_URL:-failed} |"
-            echo "| **Terminal User** | \`${TTYD_USER}\` |"
-            echo "| **Terminal Pass** | \`${TTYD_PASS}\` |"
-            echo "| **macOS GUI (noVNC)** | ${NOVNC_URL:-not running} |"
-            echo "| **macOS SSH port** | \`localhost:50922\` (from inside the web terminal) |"
-            echo "| **macOS User** | \`${OSX_USER}\` |"
-            echo "| **macOS Pass** | \`${OSX_PASS}\` |"
+            echo "| **Web Terminal URL** | ${TTYD_URL:-failed} |"
+            echo "| **Terminal Login** | \`${TTYD_USER}\` / \`${TTYD_PASS}\` |"
+            echo "| **macOS SSH (from terminal)** | \`ssh -p 50922 ${OSX_USER}@localhost\` |"
+            echo "| **macOS Password** | \`${OSX_PASS}\` |"
             echo ""
             echo "### How to use"
             echo ""
-            echo "1. Open the **noVNC URL** to complete the one-time macOS installer (GUI)."
-            echo "2. Once macOS is booted, open the **Ubuntu Web Terminal** URL and log in."
-            echo "3. Inside that terminal, SSH into macOS:"
+            echo "1. Open the **Web Terminal URL** above and log in."
+            echo "2. You will be dropped **directly into the macOS shell** via SSH."
+            echo "3. Run \`xcodebuild -version\` or \`sw_vers\` to verify."
             echo ""
-            echo "   \`\`\`bash"
-            echo "   sshpass -p '${OSX_PASS}' ssh -p 50922 -o StrictHostKeyChecking=no ${OSX_USER}@localhost"
-            echo "   \`\`\`"
-            echo ""
-            echo "4. Verify tools inside macOS: \`xcode-select -p\` and \`xcodebuild -version\`."
-            echo ""
-            echo "> ⚠️ The \`:latest\` image boots into the macOS installer, which requires"
-            echo "> GUI interaction via noVNC. The \`:auto\` image (headless) is not"
-            echo "> available on Docker Hub—only \`:latest\` is published."
+            echo "> ℹ️ This is a **terminal-only** setup — no VNC, no RDP, no GUI."
+            echo "> The \`:naked-auto\` image boots headless with SSH enabled."
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # ------------------------------------------------------------
+      # Keep runner alive with self-heal
+      # ------------------------------------------------------------
       - name: Keep runner alive
         env:
           TTYD_USER: ${{ secrets.TTYD_USER || 'admin' }}
           TTYD_PASS: ${{ secrets.TTYD_PASS || 'admin' }}
+          OSX_USER:  ${{ secrets.OSX_USER  || 'user' }}
+          OSX_PASS:  ${{ secrets.OSX_PASS  || 'alpine' }}
         run: |
-          echo "Runner alive — up to 6 hours."
+          echo "Runner alive — terminal is live for up to 6 hours."
           while sleep 120; do
+            # ttyd local health
             if ! nc -z 127.0.0.1 7681 2>/dev/null; then
               echo "⚠️ ttyd down — restarting"
               nohup ttyd -i 127.0.0.1 -p 7681 \
-                -c "${TTYD_USER}:${TTYD_PASS}" bash \
+                -c "${TTYD_USER}:${TTYD_PASS}" \
+                sshpass -p "${OSX_PASS}" ssh -o StrictHostKeyChecking=no \
+                  -o UserKnownHostsFile=/dev/null -p 50922 \
+                  "${OSX_USER}@127.0.0.1" \
                 > /tmp/ttyd.log 2>&1 &
               sleep 2
             fi
+
+            # ttyd tunnel health
             if ! pgrep -f "cloudflared tunnel.*127.0.0.1:7681" >/dev/null; then
               echo "⚠️ ttyd tunnel down — restarting"
               nohup cloudflared tunnel --no-autoupdate \
                 --url http://127.0.0.1:7681 \
                 >> /tmp/cf-ttyd.log 2>&1 &
             fi
+
+            # macOS container status (informational)
             sudo docker ps --filter name=macos --format '{{.Status}}' | grep -q Up \
               || echo "⚠️ macOS container is not running"
           done
