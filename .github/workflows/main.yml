@@ -12,27 +12,53 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 1) Install Node.js and OpenCode CLI
+      # ------------------------------------------------------------
+      # 1) Install Node.js and OpenCode CLI (with PATH fix)
+      # ------------------------------------------------------------
       - name: Install Node.js and OpenCode CLI
         run: |
           set -euo pipefail
-          # OpenCode requires Node.js 18+
+
+          # Node.js 18+ required
           if ! command -v node >/dev/null 2>&1; then
             curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
             sudo apt-get install -y nodejs
           fi
           node --version
 
-          # Install OpenCode CLI
+          # Install OpenCode CLI via official installer
           if ! command -v opencode >/dev/null 2>&1; then
             curl -fsSL https://opencode.ai/install | bash
           fi
+
+          # The installer places the binary in ~/.opencode/bin but does not
+          # persist PATH for non-interactive GitHub Actions shells.
+          export PATH="$HOME/.opencode/bin:$PATH"
+          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+
+          # Fallback: install via npm if still missing
+          if ! command -v opencode >/dev/null 2>&1; then
+            echo "Installer did not produce a binary — trying npm fallback..."
+            sudo npm install --global @opencode/cli || true
+          fi
+
+          # Final verification
+          if ! command -v opencode >/dev/null 2>&1; then
+            echo "❌ opencode still not found. Contents of ~/.opencode/bin:"
+            ls -la "$HOME/.opencode/bin" 2>/dev/null || echo "(directory missing)"
+            exit 1
+          fi
+
+          echo "✅ opencode version:"
           opencode --version
 
+      # ------------------------------------------------------------
       # 2) Install ttyd and cloudflared
+      # ------------------------------------------------------------
       - name: Install ttyd and cloudflared
         run: |
           set -euo pipefail
+
           if ! command -v ttyd >/dev/null 2>&1; then
             curl -L -o /tmp/ttyd \
               https://github.com/tsl0922/ttyd/releases/latest/download/ttyd.x86_64
@@ -52,7 +78,9 @@ jobs:
           ttyd --version
           cloudflared --version
 
+      # ------------------------------------------------------------
       # 3) Start ttyd (password-protected web terminal)
+      # ------------------------------------------------------------
       - name: Start ttyd
         env:
           TTYD_USER: ${{ secrets.TTYD_USER || 'admin' }}
@@ -72,7 +100,9 @@ jobs:
           fi
           echo "✅ ttyd is up (HTTP $CODE — 401 means auth enabled, correct)"
 
+      # ------------------------------------------------------------
       # 4) Start Cloudflare Quick Tunnel
+      # ------------------------------------------------------------
       - name: Start Cloudflare tunnel
         id: tunnel
         run: |
@@ -94,7 +124,9 @@ jobs:
           echo "TTYD_URL=$URL" >> "$GITHUB_ENV"
           echo "TTYD_URL=$URL" >> "$GITHUB_OUTPUT"
 
+      # ------------------------------------------------------------
       # 5) Publish connection info
+      # ------------------------------------------------------------
       - name: Publish connection info
         if: always()
         env:
@@ -130,7 +162,9 @@ jobs:
             echo "> cloud macOS sandbox service."
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # 6) Keep runner alive
+      # ------------------------------------------------------------
+      # 6) Keep runner alive (with self-heal)
+      # ------------------------------------------------------------
       - name: Keep runner alive
         env:
           TTYD_USER: ${{ secrets.TTYD_USER || 'admin' }}
