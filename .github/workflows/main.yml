@@ -35,7 +35,7 @@ jobs:
           fi
 
       # ------------------------------------------------------------
-      # 3) Check whether the KVM device exists and is accessible
+      # 3) Check whether the KVM device exists
       # ------------------------------------------------------------
       - name: Check /dev/kvm device
         run: |
@@ -46,25 +46,45 @@ jobs:
             if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
               echo "/dev/kvm is readable and writable by the current user."
             else
-              echo "/dev/kvm exists but permissions are restricted."
-              ls -l /dev/kvm
+              echo "/dev/kvm exists but permissions are restricted. Will fix in next step."
             fi
           fi
 
       # ------------------------------------------------------------
-      # 4) Install QEMU, KVM tools and Docker
+      # 4) Install the correct QEMU package and Docker
+      #    Note: qemu-kvm is deprecated; use qemu-system-x86 instead
       # ------------------------------------------------------------
       - name: Install QEMU, KVM tools and Docker
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y qemu-kvm qemu-system-x86 cpu-checker docker.io
+          sudo apt-get install -y \
+            qemu-system-x86 \
+            qemu-system-x86-64 \
+            qemu-utils \
+            cpu-checker \
+            docker.io
           echo "QEMU version:"
           qemu-system-x86_64 --version | head -1
           echo "Running kvm-ok (if available):"
           sudo kvm-ok || true
 
       # ------------------------------------------------------------
-      # 5) Verify Docker is usable
+      # 5) Fix /dev/kvm permissions and add user to kvm group
+      # ------------------------------------------------------------
+      - name: Fix /dev/kvm permissions
+        run: |
+          echo "Current permissions:"
+          ls -l /dev/kvm || true
+          # Add runner user to kvm group (persistent for the job)
+          sudo usermod -aG kvm "$USER" || true
+          # Temporary looser permissions so the job can proceed
+          sudo chmod 666 /dev/kvm || true
+          echo "After fix:"
+          ls -l /dev/kvm || true
+          echo "kvm group: $(getent group kvm || echo 'no kvm group')"
+
+      # ------------------------------------------------------------
+      # 6) Verify Docker is usable
       # ------------------------------------------------------------
       - name: Check Docker availability
         run: |
@@ -73,37 +93,67 @@ jobs:
           sudo docker info | head -25 || true
 
       # ------------------------------------------------------------
-      # 6) Test whether a container can access /dev/kvm
+      # 7) Test whether a container can access /dev/kvm
+      #    Uses --group-add with the KVM GID so the container
+      #    matches the host's kvm group ownership.
       # ------------------------------------------------------------
-      - name: Test Docker privileged and device access
+      - name: Test Docker access to /dev/kvm
         run: |
+          KVM_GID=$(getent group kvm | cut -d: -f3 || echo "")
+          echo "KVM GID: ${KVM_GID:-not found}"
           echo "Testing whether Docker can access /dev/kvm inside a container..."
-          sudo docker run --rm --device /dev/kvm alpine:latest \
-            sh -c 'ls -l /dev/kvm && echo "Container can see /dev/kvm"' \
-            || echo "Docker could not access /dev/kvm (this is expected on GitHub-hosted runners)."
+          if [ -n "$KVM_GID" ]; then
+            sudo docker run --rm \
+              --device /dev/kvm \
+              --group-add "$KVM_GID" \
+              alpine:latest \
+              sh -c 'ls -l /dev/kvm && echo "Container can see /dev/kvm"' \
+              || echo "Docker could not access /dev/kvm (expected on GitHub-hosted runners)."
+          else
+            sudo docker run --rm \
+              --device /dev/kvm \
+              alpine:latest \
+              sh -c 'ls -l /dev/kvm && echo "Container can see /dev/kvm"' \
+              || echo "Docker could not access /dev/kvm (expected on GitHub-hosted runners)."
+          fi
 
       # ------------------------------------------------------------
-      # 7) Attempt to start Docker-OSX with a short timeout
+      # 8) Attempt to start Docker-OSX with a short timeout
       # ------------------------------------------------------------
       - name: Attempt to start Docker-OSX
         run: |
           echo "Pulling Docker-OSX image..."
           sudo docker pull sickcodes/docker-osx:latest || echo "Pull failed."
 
+          KVM_GID=$(getent group kvm | cut -d: -f3 || echo "")
           echo "Attempting to run Docker-OSX for up to 120 seconds..."
-          timeout 120 sudo docker run --rm \
-            --device /dev/kvm \
-            --device /dev/snd \
-            -e RAM=4 \
-            -e CPU_CORES=2 \
-            sickcodes/docker-osx:latest \
-            qemu-system-x86_64 --version 2>&1 | head -40 \
-            || echo "Docker-OSX could not start because KVM is unavailable."
+
+          if [ -n "$KVM_GID" ]; then
+            timeout 120 sudo docker run --rm \
+              --device /dev/kvm \
+              --group-add "$KVM_GID" \
+              --device /dev/snd \
+              -e RAM=4 \
+              -e CPU_CORES=2 \
+              sickcodes/docker-osx:latest \
+              qemu-system-x86_64 --version 2>&1 | head -40 \
+              || echo "Docker-OSX could not start (KVM likely unavailable or incompatible)."
+          else
+            timeout 120 sudo docker run --rm \
+              --device /dev/kvm \
+              --device /dev/snd \
+              -e RAM=4 \
+              -e CPU_CORES=2 \
+              sickcodes/docker-osx:latest \
+              qemu-system-x86_64 --version 2>&1 | head -40 \
+              || echo "Docker-OSX could not start (KVM likely unavailable or incompatible)."
+          fi
 
       # ------------------------------------------------------------
-      # 8) Write a clear summary into the job summary page
+      # 9) Write a clear summary into the job summary page
       # ------------------------------------------------------------
       - name: Write summary
+        if: always()
         run: |
           {
             echo "## Docker-OSX Test Summary"
@@ -114,7 +164,8 @@ jobs:
             echo ""
             echo "- **CPU virtualization flags**: checked for Intel VMX or AMD SVM."
             echo "- **KVM device**: checked whether /dev/kvm exists and is accessible."
-            echo "- **Docker access**: tested whether a container can see /dev/kvm."
+            echo "- **QEMU package**: installed \`qemu-system-x86\` (the modern replacement for \`qemu-kvm\`)."
+            echo "- **Docker access**: tested whether a container can see /dev/kvm using \`--group-add\`."
             echo "- **Docker-OSX start**: attempted a short boot of the image."
             echo ""
             echo "Important conclusion:"
