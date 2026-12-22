@@ -1,258 +1,183 @@
-name: Docker-OSX Headless Terminal (Build & Run)
+name: macOS Web Terminal (Latest Xcode + CF Tunnel)
 
 on:
   workflow_dispatch:
 
 jobs:
-  docker-osx-headless:
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
+  macos-terminal:
+    runs-on: macos-latest
+    timeout-minutes: 360   # GitHub-hosted macOS runners are capped at 6 hours
 
     steps:
-      - name: Checkout Docker-OSX repository
+      - name: Checkout repository
         uses: actions/checkout@v4
+
+      # ------------------------------------------------------------
+      # 1) Select the latest stable Xcode
+      # ------------------------------------------------------------
+      - name: Select the latest Xcode
+        uses: maxim-lobanov/setup-xcode@v1
         with:
-          repository: sickcodes/Docker-OSX
-          path: docker-osx-repo
-          fetch-depth: 1
+          xcode-version: latest-stable
 
-      - name: Check disk space
+      - name: Verify Xcode
         run: |
-          df -h
-          echo "Docker-OSX auto image needs ~50 GB free."
-
-      - name: Install QEMU, Docker, and utilities
-        run: |
-          set -euo pipefail
-          sudo apt-get update -y
-          sudo apt-get install -y \
-            qemu-system-x86 qemu-utils cpu-checker docker.io \
-            netcat-openbsd sshpass
-          qemu-system-x86_64 --version | head -1
-          docker --version
-
-      - name: Fix /dev/kvm permissions
-        run: |
-          sudo usermod -aG kvm "$USER" || true
-          sudo chmod 666 /dev/kvm || true
-          ls -l /dev/kvm || echo "/dev/kvm missing"
+          xcodebuild -version
+          xcode-select -p
 
       # ------------------------------------------------------------
-      # Build the :auto image from the Dockerfile
-      # This downloads a ~17.5 GB macOS disk image during build.
+      # 2) Install ttyd + cloudflared (brew → direct download fallback)
       # ------------------------------------------------------------
-      - name: Build Docker-OSX :auto image
-        run: |
-          set -euo pipefail
-          cd docker-osx-repo
-          sudo docker build \
-            -f Dockerfile.auto \
-            -t sickcodes/docker-osx:auto \
-            .
-          echo "✅ :auto image built"
-
       - name: Install ttyd and cloudflared
         run: |
           set -euo pipefail
+          ARCH="$(uname -m)"
+          echo "Architecture: $ARCH"
+
+          # --- ttyd ---
           if ! command -v ttyd >/dev/null 2>&1; then
-            curl -L -o /tmp/ttyd \
-              https://github.com/tsl0922/ttyd/releases/latest/download/ttyd.x86_64
-            sudo install -m 0755 /tmp/ttyd /usr/local/bin/ttyd
+            echo "Installing ttyd via Homebrew..."
+            brew install ttyd || {
+              echo "Homebrew failed — downloading static binary"
+              if [ "$ARCH" = "arm64" ]; then
+                curl -L -o /tmp/ttyd \
+                  https://github.com/tsl0922/ttyd/releases/latest/download/ttyd.arm64
+              else
+                curl -L -o /tmp/ttyd \
+                  https://github.com/tsl0922/ttyd/releases/latest/download/ttyd.x86_64
+              fi
+              sudo install -m 0755 /tmp/ttyd /usr/local/bin/ttyd
+            }
           fi
+
+          # --- cloudflared ---
           if ! command -v cloudflared >/dev/null 2>&1; then
-            curl -L -o /tmp/cloudflared.deb \
-              https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
-            sudo dpkg -i /tmp/cloudflared.deb || {
-              curl -L -o /tmp/cloudflared \
-                https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+            echo "Installing cloudflared via Homebrew..."
+            brew install cloudflared || {
+              echo "Homebrew failed — downloading official binary"
+              if [ "$ARCH" = "arm64" ]; then
+                curl -L -o /tmp/cloudflared \
+                  https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-arm64.tgz
+              else
+                curl -L -o /tmp/cloudflared \
+                  https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-amd64.tgz
+              fi
+              tar -xzf /tmp/cloudflared -C /tmp
               sudo install -m 0755 /tmp/cloudflared /usr/local/bin/cloudflared
             }
           fi
+
+          echo "ttyd:        $(command -v ttyd)"
+          echo "cloudflared: $(command -v cloudflared)"
           ttyd --version
           cloudflared --version
 
       # ------------------------------------------------------------
-      # Start the :auto container headlessly with SSH enabled
+      # 3) Start ttyd (401 = auth enabled = success)
       # ------------------------------------------------------------
-      - name: Start Docker-OSX :auto headless
-        env:
-          OSX_USER: ${{ secrets.OSX_USER || 'user' }}
-          OSX_PASS: ${{ secrets.OSX_PASS || 'alpine' }}
-        run: |
-          set -euo pipefail
-          sudo docker rm -f macos 2>/dev/null || true
-
-          sudo docker run -d --name macos \
-            --device /dev/kvm \
-            -p 50922:10022 \
-            -e "USERNAME=${OSX_USER}" \
-            -e "PASSWORD=${OSX_PASS}" \
-            -e "RAM=6" \
-            -e "CPU_CORES=3" \
-            sickcodes/docker-osx:auto
-
-          sleep 20
-          sudo docker ps -a
-          echo "--- container logs (first 60 lines) ---"
-          sudo docker logs macos 2>&1 | head -60 || true
-
-      # ------------------------------------------------------------
-      # Wait for SSH to become reachable (the :auto image is pre-installed)
-      # ------------------------------------------------------------
-      - name: Wait for macOS SSH
-        timeout-minutes: 10
-        run: |
-          set -euo pipefail
-          echo "Waiting for macOS SSH on 127.0.0.1:50922 ..."
-          UP=false
-          for i in $(seq 1 60); do
-            if nc -z 127.0.0.1 50922 2>/dev/null; then
-              echo "✅ SSH up after $((i*10)) seconds"
-              UP=true
-              break
-            fi
-            sleep 10
-          done
-          if [ "$UP" != "true" ]; then
-            echo "❌ SSH never came up"
-            sudo docker logs macos 2>&1 | tail -80 || true
-            exit 1
-          fi
-
-      # ------------------------------------------------------------
-      # Install Xcode CLI tools inside macOS (headless)
-      # ------------------------------------------------------------
-      - name: Install Xcode CLI tools inside macOS
-        continue-on-error: true
-        env:
-          OSX_USER: ${{ secrets.OSX_USER || 'user' }}
-          OSX_PASS: ${{ secrets.OSX_PASS || 'alpine' }}
-        run: |
-          set -euo pipefail
-          SSH="sshpass -p $OSX_PASS ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -p 50922"
-
-          $SSH "${OSX_USER}@127.0.0.1" "bash -lc '
-            echo \"$OSX_PASS\" | sudo -S touch /tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress
-            PROD=\$(softwareupdate -l 2>/dev/null | grep -B1 -E \"Command Line Tools (.*) for Xcode\" | grep -oE \"Command Line Tools.*\" | tail -1)
-            if [ -n \"\$PROD\" ]; then
-              echo \"$OSX_PASS\" | sudo -S softwareupdate -i \"\$PROD\" --verbose
-            else
-              echo \"$OSX_PASS\" | sudo -S softwareupdate --install -a --verbose || true
-            fi
-            echo \"$OSX_PASS\" | sudo -S rm -f /tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress
-          '"
-
-          echo "---- Verify ----"
-          $SSH "${OSX_USER}@127.0.0.1" "xcode-select -p; xcodebuild -version 2>&1 || echo 'xcodebuild not yet available'"
-
-      # ------------------------------------------------------------
-      # Start ttyd — SSH directly into macOS
-      # ------------------------------------------------------------
-      - name: Start ttyd (SSH into macOS)
+      - name: Start ttyd
         env:
           TTYD_USER: ${{ secrets.TTYD_USER || 'admin' }}
           TTYD_PASS: ${{ secrets.TTYD_PASS || 'admin' }}
-          OSX_USER: ${{ secrets.OSX_USER || 'user' }}
-          OSX_PASS: ${{ secrets.OSX_PASS || 'alpine' }}
         run: |
           set -euo pipefail
-          nohup ttyd -i 127.0.0.1 -p 7681 \
-            -c "${TTYD_USER}:${TTYD_PASS}" \
-            sshpass -p "${OSX_PASS}" ssh -o StrictHostKeyChecking=no \
-              -o UserKnownHostsFile=/dev/null -p 50922 \
-              "${OSX_USER}@127.0.0.1" \
+          TTYD_BIN="$(command -v ttyd)"
+          nohup "$TTYD_BIN" -i 127.0.0.1 -p 7681 \
+            -c "${TTYD_USER}:${TTYD_PASS}" zsh \
             > /tmp/ttyd.log 2>&1 &
           sleep 2
           CODE="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:7681 || true)"
           echo "ttyd status: $CODE"
           if [ "$CODE" != "401" ] && [ "$CODE" != "200" ]; then
-            echo "❌ ttyd failed (HTTP $CODE)"
+            echo "❌ ttyd failed to start (HTTP $CODE)"
             cat /tmp/ttyd.log
             exit 1
           fi
           echo "✅ ttyd is up (HTTP $CODE — 401 means auth enabled, correct)"
 
       # ------------------------------------------------------------
-      # Cloudflare tunnel for ttyd
+      # 4) Start Cloudflare Quick Tunnel and extract URL
       # ------------------------------------------------------------
       - name: Start Cloudflare tunnel
         id: tunnel
         run: |
           set -euo pipefail
+          CF_BIN="$(command -v cloudflared)"
+          echo "Using cloudflared at: $CF_BIN"
+
           : > /tmp/cf-ttyd.log
-          nohup cloudflared tunnel --no-autoupdate \
+          nohup "$CF_BIN" tunnel --no-autoupdate \
             --url http://127.0.0.1:7681 \
             > /tmp/cf-ttyd.log 2>&1 &
+
           URL=""
           for i in $(seq 1 45); do
             URL="$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cf-ttyd.log | head -1 || true)"
             [ -n "$URL" ] && break
             sleep 2
           done
-          [ -n "$URL" ] || { echo "Failed to get tunnel URL"; cat /tmp/cf-ttyd.log; exit 1; }
+
+          if [ -z "$URL" ]; then
+            echo "❌ Failed to get tunnel URL"
+            cat /tmp/cf-ttyd.log
+            exit 1
+          fi
+
           echo "✅ Tunnel URL: $URL"
           echo "TTYD_URL=$URL" >> "$GITHUB_ENV"
           echo "TTYD_URL=$URL" >> "$GITHUB_OUTPUT"
 
       # ------------------------------------------------------------
-      # Publish connection info
+      # 5) Publish connection info
       # ------------------------------------------------------------
       - name: Publish connection info
         if: always()
         env:
           TTYD_USER: ${{ secrets.TTYD_USER || 'admin' }}
           TTYD_PASS: ${{ secrets.TTYD_PASS || 'admin' }}
-          OSX_USER:  ${{ secrets.OSX_USER  || 'user' }}
-          OSX_PASS:  ${{ secrets.OSX_PASS  || 'alpine' }}
         run: |
+          echo "================================================================"
+          echo "🌐  Web Terminal URL : ${TTYD_URL:-failed}"
+          echo "👤  Username         : $TTYD_USER"
+          echo "🔑  Password         : $TTYD_PASS"
+          echo "🧰  Xcode version    : $(xcodebuild -version | head -1)"
+          echo "================================================================"
+          echo "::notice title=Web Terminal::${TTYD_URL:-failed} (user:${TTYD_USER})"
+
           {
-            echo "## 🐧🍎 Docker-OSX Headless Terminal"
+            echo "## 🖥️ macOS Web Terminal"
             echo ""
             echo "| Field | Value |"
             echo "|---|---|"
-            echo "| **Web Terminal URL** | ${TTYD_URL:-failed} |"
-            echo "| **Terminal Login** | \`${TTYD_USER}\` / \`${TTYD_PASS}\` |"
-            echo "| **macOS SSH (from terminal)** | \`ssh -p 50922 ${OSX_USER}@localhost\` |"
-            echo "| **macOS Password** | \`${OSX_PASS}\` |"
+            echo "| **URL** | ${TTYD_URL:-failed} |"
+            echo "| **Username** | \`${TTYD_USER}\` |"
+            echo "| **Password** | \`${TTYD_PASS}\` |"
+            echo "| **Xcode** | \`$(xcodebuild -version | head -1)\` |"
             echo ""
-            echo "### How to use"
-            echo ""
-            echo "1. Open the **Web Terminal URL** above and log in."
-            echo "2. You will be dropped **directly into the macOS shell** via SSH."
-            echo "3. Run \`xcodebuild -version\` or \`sw_vers\` to verify."
-            echo ""
-            echo "> ℹ️ This is a **terminal-only** setup — no VNC, no RDP, no GUI."
-            echo "> The image was built locally from \`Dockerfile.auto\`."
+            echo "> Open the URL, log in, and run \`xcodebuild\` to build iOS/macOS artifacts."
           } >> "$GITHUB_STEP_SUMMARY"
 
       # ------------------------------------------------------------
-      # Keep runner alive with self-heal
+      # 6) Keep the runner alive (self-heal)
       # ------------------------------------------------------------
       - name: Keep runner alive
         env:
           TTYD_USER: ${{ secrets.TTYD_USER || 'admin' }}
           TTYD_PASS: ${{ secrets.TTYD_PASS || 'admin' }}
-          OSX_USER:  ${{ secrets.OSX_USER  || 'user' }}
-          OSX_PASS:  ${{ secrets.OSX_PASS  || 'alpine' }}
         run: |
           echo "Runner alive — terminal is live for up to 6 hours."
-          while sleep 120; do
+          while sleep 60; do
             if ! nc -z 127.0.0.1 7681 2>/dev/null; then
               echo "⚠️ ttyd down — restarting"
-              nohup ttyd -i 127.0.0.1 -p 7681 \
-                -c "${TTYD_USER}:${TTYD_PASS}" \
-                sshpass -p "${OSX_PASS}" ssh -o StrictHostKeyChecking=no \
-                  -o UserKnownHostsFile=/dev/null -p 50922 \
-                  "${OSX_USER}@127.0.0.1" \
+              nohup "$(command -v ttyd)" -i 127.0.0.1 -p 7681 \
+                -c "${TTYD_USER}:${TTYD_PASS}" zsh \
                 > /tmp/ttyd.log 2>&1 &
               sleep 2
             fi
             if ! pgrep -f "cloudflared tunnel.*127.0.0.1:7681" >/dev/null; then
-              echo "⚠️ ttyd tunnel down — restarting"
-              nohup cloudflared tunnel --no-autoupdate \
+              echo "⚠️ cloudflared down — restarting"
+              nohup "$(command -v cloudflared)" tunnel --no-autoupdate \
                 --url http://127.0.0.1:7681 \
                 >> /tmp/cf-ttyd.log 2>&1 &
             fi
-            sudo docker ps --filter name=macos --format '{{.Status}}' | grep -q Up \
-              || echo "⚠️ macOS container is not running"
           done
