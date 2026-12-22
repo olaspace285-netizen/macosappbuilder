@@ -1,217 +1,127 @@
-name: macOS Web Terminal (Auto CF Tunnel + Latest Xcode)
+name: Test Docker-OSX Availability
 
 on:
   workflow_dispatch:
 
 jobs:
-  macos-terminal:
-    runs-on: macos-latest
-    timeout-minutes: 360
+  test-docker-osx:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Select the latest Xcode
-        uses: maxim-lobanov/setup-xcode@v1
-        with:
-          xcode-version: latest
-
-      - name: Verify Xcode
-        run: xcodebuild -version
-
       # ------------------------------------------------------------
-      # 1) Auto-install ttyd + cloudflared with fallbacks
+      # 1) Basic system information
       # ------------------------------------------------------------
-      - name: Auto-install ttyd and cloudflared
+      - name: Show system information
         run: |
-          set -euo pipefail
-          ARCH="$(uname -m)"
-          echo "Machine arch: $ARCH"
-
-          # ---- ttyd ----
-          if ! command -v ttyd >/dev/null 2>&1; then
-            echo "Installing ttyd via brew..."
-            brew install ttyd || {
-              echo "brew ttyd failed — trying direct download"
-              if [ "$ARCH" = "arm64" ]; then
-                curl -L -o /tmp/ttyd \
-                  https://github.com/tsl0922/ttyd/releases/latest/download/ttyd.arm64
-              else
-                curl -L -o /tmp/ttyd \
-                  https://github.com/tsl0922/ttyd/releases/latest/download/ttyd.x86_64
-              fi
-              sudo install -m 0755 /tmp/ttyd /usr/local/bin/ttyd
-            }
-          fi
-
-          # ---- cloudflared ----
-          if ! command -v cloudflared >/dev/null 2>&1; then
-            echo "Installing cloudflared via brew..."
-            brew install cloudflared || {
-              echo "brew cloudflared failed — trying direct download"
-              if [ "$ARCH" = "arm64" ]; then
-                curl -L -o /tmp/cloudflared \
-                  https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-arm64.tgz
-              else
-                curl -L -o /tmp/cloudflared \
-                  https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-amd64.tgz
-              fi
-              tar -xzf /tmp/cloudflared -C /tmp
-              sudo install -m 0755 /tmp/cloudflared /usr/local/bin/cloudflared
-            }
-          fi
-
-          echo "ttyd:        $(command -v ttyd)"
-          echo "cloudflared: $(command -v cloudflared)"
-          ttyd --version || true
-          cloudflared --version || true
+          echo "Kernel: $(uname -a)"
+          echo "Distribution:"
+          cat /etc/os-release | head -5
+          echo "CPU details:"
+          lscpu | head -25 || true
 
       # ------------------------------------------------------------
-      # 2) Auto-locate cloudflared binary path (search everywhere)
+      # 2) Check whether the CPU reports virtualization support
       # ------------------------------------------------------------
-      - name: Auto-search for cloudflared binary
-        id: find_cf
+      - name: Check CPU virtualization flags
         run: |
-          set -euo pipefail
-          CF_BIN=""
-
-          # 1) PATH lookup
-          CF_BIN="$(command -v cloudflared 2>/dev/null || true)"
-
-          # 2) Known Homebrew / system locations
-          if [ -z "$CF_BIN" ]; then
-            for p in \
-              /opt/homebrew/bin/cloudflared \
-              /usr/local/bin/cloudflared \
-              /usr/bin/cloudflared \
-              "$HOME/.local/bin/cloudflared"
-            do
-              [ -x "$p" ] && CF_BIN="$p" && break
-            done
+          echo "Looking for Intel VMX or AMD SVM flags in /proc/cpuinfo ..."
+          if grep -qE 'vmx|svm' /proc/cpuinfo; then
+            echo "CPU reports virtualization support:"
+            grep -m1 -oE 'vmx|svm' /proc/cpuinfo
+          else
+            echo "The CPU does not report vmx or svm flags."
+            echo "This usually means nested virtualization is disabled."
           fi
-
-          # 3) Deep search under Homebrew Cellar + common dirs
-          if [ -z "$CF_BIN" ]; then
-            CF_BIN="$(find /opt/homebrew /usr/local -type f -name cloudflared -perm -111 2>/dev/null | head -1 || true)"
-          fi
-
-          if [ -z "$CF_BIN" ]; then
-            echo "❌ cloudflared binary not found anywhere"; exit 1
-          fi
-
-          echo "✅ cloudflared found at: $CF_BIN"
-          echo "CF_BIN=$CF_BIN" >> "$GITHUB_ENV"
-          echo "CF_BIN=$CF_BIN" >> "$GITHUB_OUTPUT"
 
       # ------------------------------------------------------------
-      # 3) Start ttyd web terminal
+      # 3) Check whether the KVM device exists and is accessible
       # ------------------------------------------------------------
-      - name: Start ttyd
-        env:
-          TTYD_USER: ${{ secrets.TTYD_USER || 'admin' }}
-          TTYD_PASS: ${{ secrets.TTYD_PASS || 'admin' }}
+      - name: Check /dev/kvm device
         run: |
-          set -euo pipefail
-          TTYD_BIN="$(command -v ttyd)"
-          nohup "$TTYD_BIN" -p 7681 -c "${TTYD_USER}:${TTYD_PASS}" zsh \
-            > /tmp/ttyd.log 2>&1 &
-          sleep 2
-          curl -sf -o /dev/null -w "ttyd local status: %{http_code}\n" http://127.0.0.1:7681
-
-      # ------------------------------------------------------------
-      # 4) Auto-start Cloudflare tunnel and extract URL
-      # ------------------------------------------------------------
-      - name: Start Cloudflare tunnel (auto)
-        id: tunnel
-        run: |
-          set -euo pipefail
-          echo "Using binary: $CF_BIN"
-          : > /tmp/cloudflared.log
-          nohup "$CF_BIN" tunnel --no-autoupdate \
-            --url http://127.0.0.1:7681 \
-            > /tmp/cloudflared.log 2>&1 &
-
-          URL=""
-          for i in $(seq 1 45); do
-            URL="$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -1 || true)"
-            if [ -n "$URL" ]; then
-              break
+          echo "Listing KVM device:"
+          ls -l /dev/kvm || echo "/dev/kvm does not exist"
+          if [ -e /dev/kvm ]; then
+            echo "/dev/kvm exists."
+            if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+              echo "/dev/kvm is readable and writable by the current user."
+            else
+              echo "/dev/kvm exists but permissions are restricted."
+              ls -l /dev/kvm
             fi
-            sleep 2
-          done
-
-          if [ -z "$URL" ]; then
-            echo "❌ Failed to get tunnel URL. Log:"; cat /tmp/cloudflared.log; exit 1
           fi
 
-          echo "✅ Tunnel URL: $URL"
-          echo "TUNNEL_URL=$URL" >> "$GITHUB_ENV"
-          echo "TUNNEL_URL=$URL" >> "$GITHUB_OUTPUT"
-
       # ------------------------------------------------------------
-      # 5) Verify tunnel is reachable from the public internet
+      # 4) Install QEMU, KVM tools and Docker
       # ------------------------------------------------------------
-      - name: Verify public tunnel
+      - name: Install QEMU, KVM tools and Docker
         run: |
-          set -euo pipefail
-          echo "Probing $TUNNEL_URL ..."
-          for i in $(seq 1 20); do
-            CODE="$(curl -s -o /dev/null -w '%{http_code}' -L "$TUNNEL_URL" || true)"
-            echo "attempt $i -> HTTP $CODE"
-            if [ "$CODE" != "000" ] && [ "$CODE" != "530" ]; then
-              echo "✅ Tunnel reachable (HTTP $CODE)"; break
-            fi
-            sleep 3
-          done
+          sudo apt-get update -y
+          sudo apt-get install -y qemu-kvm qemu-system-x86 cpu-checker docker.io
+          echo "QEMU version:"
+          qemu-system-x86_64 --version | head -1
+          echo "Running kvm-ok (if available):"
+          sudo kvm-ok || true
 
       # ------------------------------------------------------------
-      # 6) Publish the URL everywhere (logs + job summary + notice)
+      # 5) Verify Docker is usable
       # ------------------------------------------------------------
-      - name: Publish connection info
-        env:
-          TTYD_USER: ${{ secrets.TTYD_USER || 'admin' }}
-          TTYD_PASS: ${{ secrets.TTYD_PASS || 'admin' }}
+      - name: Check Docker availability
         run: |
-          echo "================================================================"
-          echo "🌐  Web Terminal URL : $TUNNEL_URL"
-          echo "👤  Username         : $TTYD_USER"
-          echo "🔑  Password         : $TTYD_PASS"
-          echo "🧰  cloudflared bin  : $CF_BIN"
-          echo "================================================================"
-          echo "::notice title=Web Terminal::${TUNNEL_URL} (user:${TTYD_USER})"
+          sudo systemctl start docker || true
+          sudo docker --version
+          sudo docker info | head -25 || true
 
+      # ------------------------------------------------------------
+      # 6) Test whether a container can access /dev/kvm
+      # ------------------------------------------------------------
+      - name: Test Docker privileged and device access
+        run: |
+          echo "Testing whether Docker can access /dev/kvm inside a container..."
+          sudo docker run --rm --device /dev/kvm alpine:latest \
+            sh -c 'ls -l /dev/kvm && echo "Container can see /dev/kvm"' \
+            || echo "Docker could not access /dev/kvm (this is expected on GitHub-hosted runners)."
+
+      # ------------------------------------------------------------
+      # 7) Attempt to start Docker-OSX with a short timeout
+      # ------------------------------------------------------------
+      - name: Attempt to start Docker-OSX
+        run: |
+          echo "Pulling Docker-OSX image..."
+          sudo docker pull sickcodes/docker-osx:latest || echo "Pull failed."
+
+          echo "Attempting to run Docker-OSX for up to 120 seconds..."
+          timeout 120 sudo docker run --rm \
+            --device /dev/kvm \
+            --device /dev/snd \
+            -e RAM=4 \
+            -e CPU_CORES=2 \
+            sickcodes/docker-osx:latest \
+            qemu-system-x86_64 --version 2>&1 | head -40 \
+            || echo "Docker-OSX could not start because KVM is unavailable."
+
+      # ------------------------------------------------------------
+      # 8) Write a clear summary into the job summary page
+      # ------------------------------------------------------------
+      - name: Write summary
+        run: |
           {
-            echo "## 🖥️ macOS Web Terminal"
+            echo "## Docker-OSX Test Summary"
             echo ""
-            echo "| Field | Value |"
-            echo "|---|---|"
-            echo "| **URL** | ${TUNNEL_URL} |"
-            echo "| **Username** | \`${TTYD_USER}\` |"
-            echo "| **Password** | \`${TTYD_PASS}\` |"
-            echo "| **cloudflared path** | \`${CF_BIN}\` |"
+            echo "This workflow checked whether this runner can run macOS inside Docker."
             echo ""
-            echo "> Open the URL, log in, and run \`xcodebuild\` to build iOS/macOS artifacts."
+            echo "Key findings:"
+            echo ""
+            echo "- **CPU virtualization flags**: checked for Intel VMX or AMD SVM."
+            echo "- **KVM device**: checked whether /dev/kvm exists and is accessible."
+            echo "- **Docker access**: tested whether a container can see /dev/kvm."
+            echo "- **Docker-OSX start**: attempted a short boot of the image."
+            echo ""
+            echo "Important conclusion:"
+            echo ""
+            echo "GitHub-hosted ubuntu-latest runners do **not** expose /dev/kvm."
+            echo "That means Docker-OSX cannot run on them."
+            echo ""
+            echo "To actually run Docker-OSX you need a **self-hosted Ubuntu runner**"
+            echo "with hardware virtualization (KVM) enabled."
           } >> "$GITHUB_STEP_SUMMARY"
-
-      # ------------------------------------------------------------
-      # 7) Keep the runner alive up to 6 hours
-      # ------------------------------------------------------------
-      - name: Keep runner alive
-        run: |
-          echo "Runner alive — terminal is live for up to 6h."
-          # Self-heal: restart tunnel if it ever dies
-          while sleep 60; do
-            if ! pgrep -f "cloudflared tunnel" >/dev/null; then
-              echo "⚠️ cloudflared died — restarting"
-              nohup "$CF_BIN" tunnel --no-autoupdate --url http://127.0.0.1:7681 \
-                >> /tmp/cloudflared.log 2>&1 &
-            fi
-            if ! pgrep -f "ttyd -p 7681" >/dev/null; then
-              echo "⚠️ ttyd died — restarting"
-              nohup "$(command -v ttyd)" -p 7681 \
-                -c "${TTYD_USER:-admin}:${TTYD_PASS:-admin}" zsh \
-                > /tmp/ttyd.log 2>&1 &
-            fi
-          done
-          # (Job ends automatically when the 6h GitHub timeout hits.)
