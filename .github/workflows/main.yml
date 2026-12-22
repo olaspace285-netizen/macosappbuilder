@@ -1,112 +1,84 @@
-name: macOS Web Terminal (Latest Xcode + CF Tunnel)
+name: Ubuntu OpenCode CLI Terminal
 
 on:
   workflow_dispatch:
 
 jobs:
-  macos-terminal:
-    runs-on: macos-latest
-    timeout-minutes: 360   # GitHub-hosted macOS runners are capped at 6 hours
+  ubuntu-opencode:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # ------------------------------------------------------------
-      # 1) Select the latest stable Xcode
-      # ------------------------------------------------------------
-      - name: Select the latest Xcode
-        uses: maxim-lobanov/setup-xcode@v1
-        with:
-          xcode-version: latest-stable
-
-      - name: Verify Xcode
+      # 1) Install Node.js and OpenCode CLI
+      - name: Install Node.js and OpenCode CLI
         run: |
-          xcodebuild -version
-          xcode-select -p
+          set -euo pipefail
+          # OpenCode requires Node.js 18+
+          if ! command -v node >/dev/null 2>&1; then
+            curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+            sudo apt-get install -y nodejs
+          fi
+          node --version
 
-      # ------------------------------------------------------------
-      # 2) Install ttyd + cloudflared (brew → direct download fallback)
-      # ------------------------------------------------------------
+          # Install OpenCode CLI
+          if ! command -v opencode >/dev/null 2>&1; then
+            curl -fsSL https://opencode.ai/install | bash
+          fi
+          opencode --version
+
+      # 2) Install ttyd and cloudflared
       - name: Install ttyd and cloudflared
         run: |
           set -euo pipefail
-          ARCH="$(uname -m)"
-          echo "Architecture: $ARCH"
-
-          # --- ttyd ---
           if ! command -v ttyd >/dev/null 2>&1; then
-            echo "Installing ttyd via Homebrew..."
-            brew install ttyd || {
-              echo "Homebrew failed — downloading static binary"
-              if [ "$ARCH" = "arm64" ]; then
-                curl -L -o /tmp/ttyd \
-                  https://github.com/tsl0922/ttyd/releases/latest/download/ttyd.arm64
-              else
-                curl -L -o /tmp/ttyd \
-                  https://github.com/tsl0922/ttyd/releases/latest/download/ttyd.x86_64
-              fi
-              sudo install -m 0755 /tmp/ttyd /usr/local/bin/ttyd
-            }
+            curl -L -o /tmp/ttyd \
+              https://github.com/tsl0922/ttyd/releases/latest/download/ttyd.x86_64
+            sudo install -m 0755 /tmp/ttyd /usr/local/bin/ttyd
           fi
 
-          # --- cloudflared ---
           if ! command -v cloudflared >/dev/null 2>&1; then
-            echo "Installing cloudflared via Homebrew..."
-            brew install cloudflared || {
-              echo "Homebrew failed — downloading official binary"
-              if [ "$ARCH" = "arm64" ]; then
-                curl -L -o /tmp/cloudflared \
-                  https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-arm64.tgz
-              else
-                curl -L -o /tmp/cloudflared \
-                  https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-amd64.tgz
-              fi
-              tar -xzf /tmp/cloudflared -C /tmp
+            curl -L -o /tmp/cloudflared.deb \
+              https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
+            sudo dpkg -i /tmp/cloudflared.deb || {
+              curl -L -o /tmp/cloudflared \
+                https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
               sudo install -m 0755 /tmp/cloudflared /usr/local/bin/cloudflared
             }
           fi
 
-          echo "ttyd:        $(command -v ttyd)"
-          echo "cloudflared: $(command -v cloudflared)"
           ttyd --version
           cloudflared --version
 
-      # ------------------------------------------------------------
-      # 3) Start ttyd (401 = auth enabled = success)
-      # ------------------------------------------------------------
+      # 3) Start ttyd (password-protected web terminal)
       - name: Start ttyd
         env:
           TTYD_USER: ${{ secrets.TTYD_USER || 'admin' }}
           TTYD_PASS: ${{ secrets.TTYD_PASS || 'admin' }}
         run: |
           set -euo pipefail
-          TTYD_BIN="$(command -v ttyd)"
-          nohup "$TTYD_BIN" -i 127.0.0.1 -p 7681 \
-            -c "${TTYD_USER}:${TTYD_PASS}" zsh \
+          nohup ttyd -i 127.0.0.1 -p 7681 \
+            -c "${TTYD_USER}:${TTYD_PASS}" bash \
             > /tmp/ttyd.log 2>&1 &
           sleep 2
           CODE="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:7681 || true)"
           echo "ttyd status: $CODE"
           if [ "$CODE" != "401" ] && [ "$CODE" != "200" ]; then
-            echo "❌ ttyd failed to start (HTTP $CODE)"
+            echo "❌ ttyd failed (HTTP $CODE)"
             cat /tmp/ttyd.log
             exit 1
           fi
           echo "✅ ttyd is up (HTTP $CODE — 401 means auth enabled, correct)"
 
-      # ------------------------------------------------------------
-      # 4) Start Cloudflare Quick Tunnel and extract URL
-      # ------------------------------------------------------------
+      # 4) Start Cloudflare Quick Tunnel
       - name: Start Cloudflare tunnel
         id: tunnel
         run: |
           set -euo pipefail
-          CF_BIN="$(command -v cloudflared)"
-          echo "Using cloudflared at: $CF_BIN"
-
           : > /tmp/cf-ttyd.log
-          nohup "$CF_BIN" tunnel --no-autoupdate \
+          nohup cloudflared tunnel --no-autoupdate \
             --url http://127.0.0.1:7681 \
             > /tmp/cf-ttyd.log 2>&1 &
 
@@ -117,19 +89,12 @@ jobs:
             sleep 2
           done
 
-          if [ -z "$URL" ]; then
-            echo "❌ Failed to get tunnel URL"
-            cat /tmp/cf-ttyd.log
-            exit 1
-          fi
-
+          [ -n "$URL" ] || { echo "Failed to get tunnel URL"; cat /tmp/cf-ttyd.log; exit 1; }
           echo "✅ Tunnel URL: $URL"
           echo "TTYD_URL=$URL" >> "$GITHUB_ENV"
           echo "TTYD_URL=$URL" >> "$GITHUB_OUTPUT"
 
-      # ------------------------------------------------------------
       # 5) Publish connection info
-      # ------------------------------------------------------------
       - name: Publish connection info
         if: always()
         env:
@@ -140,26 +105,32 @@ jobs:
           echo "🌐  Web Terminal URL : ${TTYD_URL:-failed}"
           echo "👤  Username         : $TTYD_USER"
           echo "🔑  Password         : $TTYD_PASS"
-          echo "🧰  Xcode version    : $(xcodebuild -version | head -1)"
+          echo "🧰  OpenCode version : $(opencode --version 2>&1 || echo 'not found')"
           echo "================================================================"
           echo "::notice title=Web Terminal::${TTYD_URL:-failed} (user:${TTYD_USER})"
 
           {
-            echo "## 🖥️ macOS Web Terminal"
+            echo "## 🐧 Ubuntu OpenCode CLI Terminal"
             echo ""
             echo "| Field | Value |"
             echo "|---|---|"
-            echo "| **URL** | ${TTYD_URL:-failed} |"
+            echo "| **Web Terminal URL** | ${TTYD_URL:-failed} |"
             echo "| **Username** | \`${TTYD_USER}\` |"
             echo "| **Password** | \`${TTYD_PASS}\` |"
-            echo "| **Xcode** | \`$(xcodebuild -version | head -1)\` |"
+            echo "| **OpenCode CLI** | \`$(opencode --version 2>&1 || echo 'not found')\` |"
             echo ""
-            echo "> Open the URL, log in, and run \`xcodebuild\` to build iOS/macOS artifacts."
+            echo "### How to use"
+            echo ""
+            echo "1. Open the **Web Terminal URL** above and log in."
+            echo "2. Run \`opencode\` inside the terminal to start the AI agent."
+            echo "3. OpenCode can read, edit, and run commands in your repo."
+            echo ""
+            echo "> ⚠️ **macOS/iOS builds:** Ubuntu cannot natively compile Apple apps."
+            echo "> To build from this runner, connect to a remote Mac (SSH) or use a"
+            echo "> cloud macOS sandbox service."
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # ------------------------------------------------------------
-      # 6) Keep the runner alive (self-heal)
-      # ------------------------------------------------------------
+      # 6) Keep runner alive
       - name: Keep runner alive
         env:
           TTYD_USER: ${{ secrets.TTYD_USER || 'admin' }}
@@ -169,14 +140,14 @@ jobs:
           while sleep 60; do
             if ! nc -z 127.0.0.1 7681 2>/dev/null; then
               echo "⚠️ ttyd down — restarting"
-              nohup "$(command -v ttyd)" -i 127.0.0.1 -p 7681 \
-                -c "${TTYD_USER}:${TTYD_PASS}" zsh \
+              nohup ttyd -i 127.0.0.1 -p 7681 \
+                -c "${TTYD_USER}:${TTYD_PASS}" bash \
                 > /tmp/ttyd.log 2>&1 &
               sleep 2
             fi
             if ! pgrep -f "cloudflared tunnel.*127.0.0.1:7681" >/dev/null; then
-              echo "⚠️ cloudflared down — restarting"
-              nohup "$(command -v cloudflared)" tunnel --no-autoupdate \
+              echo "⚠️ ttyd tunnel down — restarting"
+              nohup cloudflared tunnel --no-autoupdate \
                 --url http://127.0.0.1:7681 \
                 >> /tmp/cf-ttyd.log 2>&1 &
             fi
