@@ -6,17 +6,18 @@ on:
 jobs:
   docker-osx-terminal:
     runs-on: ubuntu-latest
-    timeout-minutes: 360 # 6 hours hard cap on GitHub-hosted runners
+    timeout-minutes: 360   # GitHub-hosted hard cap: 6 hours
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
       # ------------------------------------------------------------
-      # 1) Install packages (qemu-system-x86 replaces deprecated qemu-kvm)
+      # 1) Install packages
       # ------------------------------------------------------------
       - name: Install QEMU, Docker, and utilities
         run: |
+          set -euo pipefail
           sudo apt-get update -y
           sudo apt-get install -y \
             qemu-system-x86 \
@@ -31,7 +32,7 @@ jobs:
           docker --version
 
       # ------------------------------------------------------------
-      # 2) Fix /dev/kvm permissions (owner is root:kvm by default)
+      # 2) Fix /dev/kvm permissions
       # ------------------------------------------------------------
       - name: Fix /dev/kvm permissions
         run: |
@@ -40,20 +41,18 @@ jobs:
           ls -l /dev/kvm || echo "/dev/kvm missing"
 
       # ------------------------------------------------------------
-      # 3) Install ttyd (web terminal) + cloudflared
+      # 3) Install ttyd + cloudflared
       # ------------------------------------------------------------
       - name: Install ttyd and cloudflared
         run: |
           set -euo pipefail
 
-          # ttyd
           if ! command -v ttyd >/dev/null 2>&1; then
             curl -L -o /tmp/ttyd \
               https://github.com/tsl0922/ttyd/releases/latest/download/ttyd.x86_64
             sudo install -m 0755 /tmp/ttyd /usr/local/bin/ttyd
           fi
 
-          # cloudflared
           if ! command -v cloudflared >/dev/null 2>&1; then
             curl -L -o /tmp/cloudflared.deb \
               https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
@@ -68,25 +67,34 @@ jobs:
           cloudflared --version
 
       # ------------------------------------------------------------
-      # 4) Start ttyd (password-protected web terminal on Ubuntu)
+      # 4) Start ttyd (401 = auth enabled = success)
       # ------------------------------------------------------------
       - name: Start ttyd web terminal
         env:
           TTYD_USER: ${{ secrets.TTYD_USER || 'admin' }}
           TTYD_PASS: ${{ secrets.TTYD_PASS || 'admin' }}
         run: |
+          set -euo pipefail
           nohup ttyd -i 127.0.0.1 -p 7681 \
             -c "${TTYD_USER}:${TTYD_PASS}" bash \
             > /tmp/ttyd.log 2>&1 &
           sleep 2
-          curl -sf -o /dev/null -w "ttyd status: %{http_code}\n" http://127.0.0.1:7681
+          CODE="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:7681 || true)"
+          echo "ttyd status: $CODE"
+          if [ "$CODE" != "401" ] && [ "$CODE" != "200" ]; then
+            echo "❌ ttyd failed to start (HTTP $CODE)"
+            cat /tmp/ttyd.log
+            exit 1
+          fi
+          echo "✅ ttyd is up (HTTP $CODE — 401 means auth enabled, which is correct)"
 
       # ------------------------------------------------------------
-      # 5) Start Cloudflare Quick Tunnel for ttyd (gets the URL)
+      # 5) Cloudflare tunnel for ttyd
       # ------------------------------------------------------------
       - name: Start Cloudflare tunnel (ttyd)
         id: tunnel
         run: |
+          set -euo pipefail
           : > /tmp/cf-ttyd.log
           nohup cloudflared tunnel --no-autoupdate \
             --url http://127.0.0.1:7681 \
@@ -105,7 +113,9 @@ jobs:
           echo "TTYD_URL=$URL" >> "$GITHUB_OUTPUT"
 
       # ------------------------------------------------------------
-      # 6) Pull and start Docker-OSX (auto image installs macOS headless)
+      # 6) Pull and start Docker-OSX
+      #    Container runs as root, so it can already read/write /dev/kvm
+      #    (which is root:kvm 0660) — no --group-add needed.
       # ------------------------------------------------------------
       - name: Pull Docker-OSX image
         run: |
@@ -118,12 +128,10 @@ jobs:
           OSX_PASS: ${{ secrets.OSX_PASS || 'pass' }}
         run: |
           set -euo pipefail
-          KVM_GID=$(getent group kvm | cut -d: -f3 || echo "")
           sudo docker rm -f macos 2>/dev/null || true
 
           sudo docker run -d --name macos \
             --device /dev/kvm \
-            ${KVM_GID:+--group-add "$KVM_GID"} \
             -p 50922:10022 \
             -p 5900:5900 \
             -e "USERNAME=${OSX_USER}" \
@@ -131,7 +139,7 @@ jobs:
             -e "RAM=6" \
             -e "CPU_CORES=3" \
             -e "DISPLAY=false" \
-            sickcodes/docker-osx:auto 2>&1
+            sickcodes/docker-osx:auto
 
           sleep 20
           sudo docker ps -a
@@ -139,16 +147,16 @@ jobs:
           sudo docker logs macos 2>&1 | head -60 || true
 
       # ------------------------------------------------------------
-      # 7) Wait for macOS SSH to become reachable (can take 1-3 hours)
+      # 7) Wait for macOS SSH to come up (first boot installs macOS)
       # ------------------------------------------------------------
-      - name: Wait for macOS SSH (up to 4 hours)
-        timeout-minutes: 240
+      - name: Wait for macOS SSH
+        timeout-minutes: 180
         run: |
-          echo "Waiting for macOS SSH on port 50922..."
-          echo "Note: Docker-OSX first-boot downloads a ~600MB macOS recovery image,"
-          echo "then installs macOS — typically 1-3 hours total."
+          set -euo pipefail
+          echo "Waiting for macOS SSH on 127.0.0.1:50922..."
+          echo "First boot downloads ~600 MB recovery + installs macOS (1-3 hours)."
           UP=false
-          for i in $(seq 1 1440); do
+          for i in $(seq 1 1080); do
             if nc -z 127.0.0.1 50922 2>/dev/null; then
               echo "✅ SSH up after $((i*10)) seconds"
               UP=true
@@ -156,18 +164,18 @@ jobs:
             fi
             if [ $((i % 30)) -eq 0 ]; then
               echo "[$((i*10))s] still waiting..."
-              sudo docker ps --filter name=macos
+              sudo docker ps --filter name=macos --format '{{.Status}}' || true
             fi
             sleep 10
           done
           if [ "$UP" != "true" ]; then
-            echo "❌ SSH never came up — macOS likely did not finish installing in time."
+            echo "❌ SSH never came up in time"
             sudo docker logs macos 2>&1 | tail -80 || true
             exit 1
           fi
 
       # ------------------------------------------------------------
-      # 8) Try to install Xcode CLI tools inside macOS (headless)
+      # 8) Install Xcode Command Line Tools headless
       # ------------------------------------------------------------
       - name: Install Xcode CLI tools inside macOS
         continue-on-error: true
@@ -175,33 +183,33 @@ jobs:
           OSX_USER: ${{ secrets.OSX_USER || 'user' }}
           OSX_PASS: ${{ secrets.OSX_PASS || 'pass' }}
         run: |
-          echo "Installing Xcode CLI tools via softwareupdate (most reliable headless path)..."
-          sshpass -p "$OSX_PASS" ssh -o StrictHostKeyChecking=no \
-            -o UserKnownHostsFile=/dev/null -p 50922 \
-            "${OSX_USER}@127.0.0.1" \
-            'sudo softwareupdate --install -a 2>&1 || true'
+          set -euo pipefail
+          SSH="sshpass -p $OSX_PASS ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -p 50922"
 
-          echo "Attempting xcode-select --install as a backup..."
-          sshpass -p "$OSX_PASS" ssh -o StrictHostKeyChecking=no \
-            -o UserKnownHostsFile=/dev/null -p 50922 \
-            "${OSX_USER}@127.0.0.1" \
-            'xcode-select --install 2>&1 || true'
+          echo "---- Trigger on-demand CLT install (headless) ----"
+          $SSH "${OSX_USER}@127.0.0.1" "bash -lc '
+            echo \"$OSX_PASS\" | sudo -S touch /tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress
+            PROD=\$(softwareupdate -l 2>/dev/null | grep -B1 -E \"Command Line Tools (.*) for Xcode\" | grep -oE \"Command Line Tools.*\" | tail -1)
+            echo \"Found product: \$PROD\"
+            if [ -n \"\$PROD\" ]; then
+              echo \"$OSX_PASS\" | sudo -S softwareupdate -i \"\$PROD\" --verbose
+            else
+              echo \"CLT product not found via softwareupdate; trying --install -a\"
+              echo \"$OSX_PASS\" | sudo -S softwareupdate --install -a --verbose || true
+            fi
+            echo \"$OSX_PASS\" | sudo -S rm -f /tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress
+          '"
 
-          echo "Waiting 5 minutes for installation to complete..."
-          sleep 300
-
-          echo "Checking Xcode CLI availability:"
-          sshpass -p "$OSX_PASS" ssh -o StrictHostKeyChecking=no \
-            -o UserKnownHostsFile=/dev/null -p 50922 \
-            "${OSX_USER}@127.0.0.1" \
-            'xcode-select -p 2>&1; xcodebuild -version 2>&1 || echo "Xcode CLI not yet available"'
+          echo "---- Verify ----"
+          $SSH "${OSX_USER}@127.0.0.1" "xcode-select -p; xcodebuild -version 2>&1 || echo 'xcodebuild not yet available'"
 
       # ------------------------------------------------------------
-      # 9) Optional: noVNC GUI access to macOS (for setup dialogs)
+      # 9) Optional: noVNC GUI access to macOS
       # ------------------------------------------------------------
       - name: Start noVNC + CF tunnel for macOS GUI
         continue-on-error: true
         run: |
+          set -euo pipefail
           nohup websockify --web=/usr/share/novnc/ 6080 127.0.0.1:5900 \
             > /tmp/novnc.log 2>&1 &
           sleep 2
@@ -222,19 +230,19 @@ jobs:
             echo "NOVNC_URL=$URL" >> "$GITHUB_ENV"
             echo "✅ noVNC URL: $URL"
           else
-            echo "⚠️ noVNC tunnel failed; skipping (macOS GUI unavailable)"
+            echo "⚠️ noVNC tunnel failed — GUI access will be unavailable"
           fi
 
       # ------------------------------------------------------------
-      # 10) Publish everything into the job summary
+      # 10) Publish connection info
       # ------------------------------------------------------------
       - name: Publish connection info
         if: always()
         env:
           TTYD_USER: ${{ secrets.TTYD_USER || 'admin' }}
           TTYD_PASS: ${{ secrets.TTYD_PASS || 'admin' }}
-          OSX_USER: ${{ secrets.OSX_USER || 'user' }}
-          OSX_PASS: ${{ secrets.OSX_PASS || 'pass' }}
+          OSX_USER:  ${{ secrets.OSX_USER  || 'user' }}
+          OSX_PASS:  ${{ secrets.OSX_PASS  || 'pass' }}
         run: |
           {
             echo "## 🐧🍎 Docker-OSX Web Terminal"
@@ -252,24 +260,24 @@ jobs:
             echo "### How to use"
             echo ""
             echo "1. Open the **Ubuntu Web Terminal** URL and log in."
-            echo "2. Inside that terminal, SSH into macOS:"
+            echo "2. Inside it, SSH into macOS:"
             echo ""
             echo "   \`\`\`bash"
             echo "   sshpass -p '${OSX_PASS}' ssh -p 50922 -o StrictHostKeyChecking=no ${OSX_USER}@localhost"
             echo "   \`\`\`"
             echo ""
-            echo "3. Inside macOS, run \`xcodebuild -version\` to verify Xcode CLI."
-            echo "4. If you need the macOS GUI (for the Xcode installer dialog),"
+            echo "3. Verify tools inside macOS: \`xcode-select -p\` and \`xcodebuild -version\`."
+            echo "4. If you need the macOS GUI (for the Xcode installer dialogs),"
             echo "   open the **noVNC** URL and click **Connect**."
             echo ""
-            echo "> ⚠️ Docker-OSX on a GitHub-hosted runner is **slow**. macOS install"
-            echo "> can take 1-3 hours. If the job hits the 6-hour cap before"
-            echo "> macOS finishes booting, consider a **self-hosted** Ubuntu runner"
-            echo "> or the native **macos-latest** runner."
+            echo "> ⚠️ First boot of Docker-OSX downloads ~600 MB and installs macOS —"
+            echo "> typically 1-3 hours. If GitHub's 6-hour cap interrupts before macOS"
+            echo "> is ready, use a **self-hosted Ubuntu runner** with KVM, or the"
+            echo "> native **macos-latest** runner."
           } >> "$GITHUB_STEP_SUMMARY"
 
       # ------------------------------------------------------------
-      # 11) Keep the runner alive until the 6-hour cap
+      # 11) Keep the runner alive (precise self-heal)
       # ------------------------------------------------------------
       - name: Keep runner alive
         env:
@@ -278,17 +286,24 @@ jobs:
         run: |
           echo "Runner alive — up to 6 hours."
           while sleep 120; do
-            if ! pgrep -f "cloudflared tunnel" >/dev/null; then
-              echo "⚠️ cloudflared died — restarting ttyd tunnel"
-              nohup cloudflared tunnel --no-autoupdate \
-                --url http://127.0.0.1:7681 >> /tmp/cf-ttyd.log 2>&1 &
-            fi
-            if ! pgrep -f "ttyd -i 127.0.0.1 -p 7681" >/dev/null; then
-              echo "⚠️ ttyd died — restarting"
+            # ttyd local health
+            if ! nc -z 127.0.0.1 7681 2>/dev/null; then
+              echo "⚠️ ttyd down — restarting"
               nohup ttyd -i 127.0.0.1 -p 7681 \
                 -c "${TTYD_USER}:${TTYD_PASS}" bash \
                 > /tmp/ttyd.log 2>&1 &
+              sleep 2
             fi
+
+            # ttyd tunnel health (must point at :7681)
+            if ! pgrep -f "cloudflared tunnel.*127.0.0.1:7681" >/dev/null; then
+              echo "⚠️ ttyd tunnel down — restarting"
+              nohup cloudflared tunnel --no-autoupdate \
+                --url http://127.0.0.1:7681 \
+                >> /tmp/cf-ttyd.log 2>&1 &
+            fi
+
+            # macOS container status (informational)
             sudo docker ps --filter name=macos --format '{{.Status}}' | grep -q Up \
               || echo "⚠️ macOS container is not running"
           done
