@@ -6,53 +6,36 @@ on:
 jobs:
   docker-osx-terminal:
     runs-on: ubuntu-latest
-    timeout-minutes: 360   # GitHub-hosted hard cap: 6 hours
+    timeout-minutes: 360
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # ------------------------------------------------------------
-      # 1) Install packages
-      # ------------------------------------------------------------
       - name: Install QEMU, Docker, and utilities
         run: |
           set -euo pipefail
           sudo apt-get update -y
           sudo apt-get install -y \
-            qemu-system-x86 \
-            qemu-utils \
-            cpu-checker \
-            docker.io \
-            netcat-openbsd \
-            sshpass \
-            novnc \
-            websockify
+            qemu-system-x86 qemu-utils cpu-checker docker.io \
+            netcat-openbsd sshpass novnc websockify
           qemu-system-x86_64 --version | head -1
           docker --version
 
-      # ------------------------------------------------------------
-      # 2) Fix /dev/kvm permissions
-      # ------------------------------------------------------------
       - name: Fix /dev/kvm permissions
         run: |
           sudo usermod -aG kvm "$USER" || true
           sudo chmod 666 /dev/kvm || true
           ls -l /dev/kvm || echo "/dev/kvm missing"
 
-      # ------------------------------------------------------------
-      # 3) Install ttyd + cloudflared
-      # ------------------------------------------------------------
       - name: Install ttyd and cloudflared
         run: |
           set -euo pipefail
-
           if ! command -v ttyd >/dev/null 2>&1; then
             curl -L -o /tmp/ttyd \
               https://github.com/tsl0922/ttyd/releases/latest/download/ttyd.x86_64
             sudo install -m 0755 /tmp/ttyd /usr/local/bin/ttyd
           fi
-
           if ! command -v cloudflared >/dev/null 2>&1; then
             curl -L -o /tmp/cloudflared.deb \
               https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
@@ -62,13 +45,9 @@ jobs:
               sudo install -m 0755 /tmp/cloudflared /usr/local/bin/cloudflared
             }
           fi
-
           ttyd --version
           cloudflared --version
 
-      # ------------------------------------------------------------
-      # 4) Start ttyd (401 = auth enabled = success)
-      # ------------------------------------------------------------
       - name: Start ttyd web terminal
         env:
           TTYD_USER: ${{ secrets.TTYD_USER || 'admin' }}
@@ -88,9 +67,6 @@ jobs:
           fi
           echo "✅ ttyd is up (HTTP $CODE — 401 means auth enabled, which is correct)"
 
-      # ------------------------------------------------------------
-      # 5) Cloudflare tunnel for ttyd
-      # ------------------------------------------------------------
       - name: Start Cloudflare tunnel (ttyd)
         id: tunnel
         run: |
@@ -99,28 +75,20 @@ jobs:
           nohup cloudflared tunnel --no-autoupdate \
             --url http://127.0.0.1:7681 \
             > /tmp/cf-ttyd.log 2>&1 &
-
           URL=""
           for i in $(seq 1 45); do
             URL="$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cf-ttyd.log | head -1 || true)"
             [ -n "$URL" ] && break
             sleep 2
           done
-
           [ -n "$URL" ] || { echo "Failed to get tunnel URL"; cat /tmp/cf-ttyd.log; exit 1; }
           echo "✅ Tunnel URL: $URL"
           echo "TTYD_URL=$URL" >> "$GITHUB_ENV"
           echo "TTYD_URL=$URL" >> "$GITHUB_OUTPUT"
 
-      # ------------------------------------------------------------
-      # 6) Pull and start Docker-OSX
-      #    Container runs as root, so it can already read/write /dev/kvm
-      #    (which is root:kvm 0660) — no --group-add needed.
-      # ------------------------------------------------------------
       - name: Pull Docker-OSX image
         run: |
-          sudo docker pull sickcodes/docker-osx:auto \
-            || sudo docker pull sickcodes/docker-osx:latest
+          sudo docker pull sickcodes/docker-osx:latest
 
       - name: Start Docker-OSX container
         env:
@@ -129,7 +97,6 @@ jobs:
         run: |
           set -euo pipefail
           sudo docker rm -f macos 2>/dev/null || true
-
           sudo docker run -d --name macos \
             --device /dev/kvm \
             -p 50922:10022 \
@@ -139,22 +106,19 @@ jobs:
             -e "RAM=6" \
             -e "CPU_CORES=3" \
             -e "DISPLAY=false" \
-            sickcodes/docker-osx:auto
-
+            sickcodes/docker-osx:latest
           sleep 20
           sudo docker ps -a
           echo "--- container logs (first 60 lines) ---"
           sudo docker logs macos 2>&1 | head -60 || true
 
-      # ------------------------------------------------------------
-      # 7) Wait for macOS SSH to come up (first boot installs macOS)
-      # ------------------------------------------------------------
       - name: Wait for macOS SSH
         timeout-minutes: 180
         run: |
           set -euo pipefail
           echo "Waiting for macOS SSH on 127.0.0.1:50922..."
-          echo "First boot downloads ~600 MB recovery + installs macOS (1-3 hours)."
+          echo "The :latest image boots into the macOS installer."
+          echo "Use the noVNC URL (published below) to complete the one-time GUI installation."
           UP=false
           for i in $(seq 1 1080); do
             if nc -z 127.0.0.1 50922 2>/dev/null; then
@@ -174,9 +138,6 @@ jobs:
             exit 1
           fi
 
-      # ------------------------------------------------------------
-      # 8) Install Xcode Command Line Tools headless
-      # ------------------------------------------------------------
       - name: Install Xcode CLI tools inside macOS
         continue-on-error: true
         env:
@@ -185,7 +146,6 @@ jobs:
         run: |
           set -euo pipefail
           SSH="sshpass -p $OSX_PASS ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -p 50922"
-
           echo "---- Trigger on-demand CLT install (headless) ----"
           $SSH "${OSX_USER}@127.0.0.1" "bash -lc '
             echo \"$OSX_PASS\" | sudo -S touch /tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress
@@ -199,13 +159,9 @@ jobs:
             fi
             echo \"$OSX_PASS\" | sudo -S rm -f /tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress
           '"
-
           echo "---- Verify ----"
           $SSH "${OSX_USER}@127.0.0.1" "xcode-select -p; xcodebuild -version 2>&1 || echo 'xcodebuild not yet available'"
 
-      # ------------------------------------------------------------
-      # 9) Optional: noVNC GUI access to macOS
-      # ------------------------------------------------------------
       - name: Start noVNC + CF tunnel for macOS GUI
         continue-on-error: true
         run: |
@@ -213,19 +169,16 @@ jobs:
           nohup websockify --web=/usr/share/novnc/ 6080 127.0.0.1:5900 \
             > /tmp/novnc.log 2>&1 &
           sleep 2
-
           : > /tmp/cf-novnc.log
           nohup cloudflared tunnel --no-autoupdate \
             --url http://127.0.0.1:6080 \
             > /tmp/cf-novnc.log 2>&1 &
-
           URL=""
           for i in $(seq 1 45); do
             URL="$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cf-novnc.log | head -1 || true)"
             [ -n "$URL" ] && break
             sleep 2
           done
-
           if [ -n "$URL" ]; then
             echo "NOVNC_URL=$URL" >> "$GITHUB_ENV"
             echo "✅ noVNC URL: $URL"
@@ -233,9 +186,6 @@ jobs:
             echo "⚠️ noVNC tunnel failed — GUI access will be unavailable"
           fi
 
-      # ------------------------------------------------------------
-      # 10) Publish connection info
-      # ------------------------------------------------------------
       - name: Publish connection info
         if: always()
         env:
@@ -259,26 +209,21 @@ jobs:
             echo ""
             echo "### How to use"
             echo ""
-            echo "1. Open the **Ubuntu Web Terminal** URL and log in."
-            echo "2. Inside it, SSH into macOS:"
+            echo "1. Open the **noVNC URL** to complete the one-time macOS installer (GUI)."
+            echo "2. Once macOS is booted, open the **Ubuntu Web Terminal** URL and log in."
+            echo "3. Inside that terminal, SSH into macOS:"
             echo ""
             echo "   \`\`\`bash"
             echo "   sshpass -p '${OSX_PASS}' ssh -p 50922 -o StrictHostKeyChecking=no ${OSX_USER}@localhost"
             echo "   \`\`\`"
             echo ""
-            echo "3. Verify tools inside macOS: \`xcode-select -p\` and \`xcodebuild -version\`."
-            echo "4. If you need the macOS GUI (for the Xcode installer dialogs),"
-            echo "   open the **noVNC** URL and click **Connect**."
+            echo "4. Verify tools inside macOS: \`xcode-select -p\` and \`xcodebuild -version\`."
             echo ""
-            echo "> ⚠️ First boot of Docker-OSX downloads ~600 MB and installs macOS —"
-            echo "> typically 1-3 hours. If GitHub's 6-hour cap interrupts before macOS"
-            echo "> is ready, use a **self-hosted Ubuntu runner** with KVM, or the"
-            echo "> native **macos-latest** runner."
+            echo "> ⚠️ The \`:latest\` image boots into the macOS installer, which requires"
+            echo "> GUI interaction via noVNC. The \`:auto\` image (headless) is not"
+            echo "> available on Docker Hub—only \`:latest\` is published."
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # ------------------------------------------------------------
-      # 11) Keep the runner alive (precise self-heal)
-      # ------------------------------------------------------------
       - name: Keep runner alive
         env:
           TTYD_USER: ${{ secrets.TTYD_USER || 'admin' }}
@@ -286,7 +231,6 @@ jobs:
         run: |
           echo "Runner alive — up to 6 hours."
           while sleep 120; do
-            # ttyd local health
             if ! nc -z 127.0.0.1 7681 2>/dev/null; then
               echo "⚠️ ttyd down — restarting"
               nohup ttyd -i 127.0.0.1 -p 7681 \
@@ -294,16 +238,12 @@ jobs:
                 > /tmp/ttyd.log 2>&1 &
               sleep 2
             fi
-
-            # ttyd tunnel health (must point at :7681)
             if ! pgrep -f "cloudflared tunnel.*127.0.0.1:7681" >/dev/null; then
               echo "⚠️ ttyd tunnel down — restarting"
               nohup cloudflared tunnel --no-autoupdate \
                 --url http://127.0.0.1:7681 \
                 >> /tmp/cf-ttyd.log 2>&1 &
             fi
-
-            # macOS container status (informational)
             sudo docker ps --filter name=macos --format '{{.Status}}' | grep -q Up \
               || echo "⚠️ macOS container is not running"
           done
